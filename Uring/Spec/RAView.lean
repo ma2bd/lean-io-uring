@@ -315,6 +315,12 @@ def buggyRelaxedPublishSqTail {sqG cqG : RingGeom} (w : RAWorld sqG cqG) :
     RAWorld sqG cqG :=
   { w with sqPubTail := w.userSqTail }  -- BUG: sqTailRelView stays stale!
 
+/--
+  **Negative Counterexample (Why Release/Acquire Fences Are Strictly Required):**
+  If userspace replaces `store_release(sq_tail)` with a `relaxed` store (updating `sqPubTail`
+  without releasing `userSqView`), the kernel can legally observe a stale `default` SQE
+  (`userData = 0`) instead of the submitted SQE (`userData = 42`), losing the submission.
+-/
 theorem relaxed_sq_tail_loses_visibility (sqG cqG : RingGeom) :
     let w0 := RAWorld.init sqG cqG
     let sqe := RawSqe.nop 42

@@ -410,6 +410,12 @@ theorem RAReach.inv {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
 
 /-! ### Theorem T1: Boundedness & 32-Bit Modular Wrap-Around Safety -/
 
+/--
+  **T1 (Boundedness & 32-Bit Modular Wrap-Around Safety):**
+  In every reachable weak-memory ring state, concrete 32-bit `UInt32` ring differences
+  `(concreteSqTail - concreteSqHead).toNat` and `(concreteCqTail - concreteCqHead).toNat`
+  equal the exact unbounded `Nat` live counts and never exceed ring capacity.
+-/
 theorem T1_bounded_and_wrap_safe {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hReach : RAReach (RAWorld.init sqG cqG) w) :
     RingGeom.liveCount w.concreteSqHead w.concreteSqTail = w.sqPubTail - w.sqHead ∧
@@ -450,6 +456,11 @@ def KernelOwnsCqSlot {sqG cqG} (w : RAWorld sqG cqG) (s : Fin cqG.cap) : Prop :=
 def UserOwnsCqSlot {sqG cqG} (w : RAWorld sqG cqG) (s : Fin cqG.cap) : Prop :=
   ∃ k, w.cqHead ≤ k ∧ k < w.cqTail ∧ cqG.slot (UInt32.ofNat k) = s
 
+/--
+  **T2a (Disjoint SQ Slot Ownership / Data-Race Freedom):**
+  In every reachable state, no Submission Queue slot is simultaneously owned by userspace
+  and the kernel.
+-/
 theorem T2_disjoint_sq_ownership {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hReach : RAReach (RAWorld.init sqG cqG) w) (s : Fin sqG.cap) :
     ¬ (UserOwnsSqSlot w s ∧ KernelOwnsSqSlot w s) := by
@@ -461,6 +472,11 @@ theorem T2_disjoint_sq_ownership {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     exact slot_disjoint_split sqG hk1 hk2 (by omega) (by omega)
   exact hNe (hks.trans hus.symm)
 
+/--
+  **T2b (Disjoint CQ Slot Ownership / Data-Race Freedom):**
+  In every reachable state, no Completion Queue slot is simultaneously owned by the kernel
+  and userspace.
+-/
 theorem T2_disjoint_cq_ownership {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hReach : RAReach (RAWorld.init sqG cqG) w) (s : Fin cqG.cap) :
     ¬ (KernelOwnsCqSlot w s ∧ UserOwnsCqSlot w s) := by
@@ -473,6 +489,11 @@ theorem T2_disjoint_cq_ownership {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
 
 /-! ### Theorem T3: Release-Acquire Visibility (Zero Stale Reads) -/
 
+/--
+  **T3a (Release-Acquire SQ Visibility):**
+  Whenever the kernel reads an acquired SQ slot at `sqHead`, the weak-memory `CanRead`
+  relation collapses uniquely to the exact `RawSqe` written by userspace (zero stale reads).
+-/
 theorem T3_kernel_consume_exact_sqe {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hInv : RAInv w) {sqe : RawSqe}
     (hAvail : w.sqHead < w.kernelCachedSqTail)
@@ -484,6 +505,11 @@ theorem T3_kernel_consume_exact_sqe {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hInv.kernelSqLive w.sqHead (Nat.le_refl _) hAvail)
     hRead
 
+/--
+  **T3b (Release-Acquire CQ Visibility):**
+  Whenever userspace reads an acquired CQ slot at `cqHead`, the weak-memory `CanRead`
+  relation collapses uniquely to the exact `RawCqe` written by the kernel (zero stale reads).
+-/
 theorem T3_user_reap_exact_cqe {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hInv : RAInv w) {cqe : RawCqe}
     (hAvail : w.cqHead < w.userCachedCqTail)
