@@ -29,8 +29,8 @@ lake env lean Audit.lean
 ## Verso Manual (`doc/`)
 
 `doc/` is a sibling Lake package (requiring `lean-io-uring` by local path `".."` and Verso from
-`github.com/ma2bd/verso` at `mb/keyboard-page-navigation`), so the main library stays completely
-dependency-free.
+`github.com/ma2bd/verso` at `mb/keyboard-page-navigation-v4.36.0`), so the main library stays
+completely dependency-free.
 
 ```sh
 cd doc

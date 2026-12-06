@@ -7,8 +7,12 @@ path (`".."`), while the development requires nothing of `doc/`. `lake build` at
 root is therefore untouched by Verso or its dependencies.
 -/
 
+-- Verso comes from the `ma2bd/verso` fork at `mb/keyboard-page-navigation-v4.36.0`:
+-- upstream's `v4.36.0` tag plus arrow-key page navigation and
+-- `verso.docstring.showPropDefs`/`showTypeDefs` (displaying the defining body of `Prop`-
+-- and `Type`-valued definitions in `{docstring}`).
 require verso from git "https://github.com/ma2bd/verso"
-  @ "mb/keyboard-page-navigation"
+  @ "mb/keyboard-page-navigation-v4.36.0"
 require «lean-io-uring» from ".."
 
 package doc where
