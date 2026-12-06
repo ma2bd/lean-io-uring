@@ -1,0 +1,265 @@
+/-
+  Uring/Core.lean
+
+  Typed `io_uring` operations (all 6 core opcodes + fixed-buffer + cancel + nop),
+  generational `InFlightTable` (preventing ABA / stale `user_data` collisions),
+  and the generic `CoreEngine` parameterized over `[Monad m] [RingMem m]`.
+-/
+import Uring.ABI
+import Uring.RingMem
+import Uring.Region
+
+namespace Uring
+
+/-- High-level typed descriptor of every supported `io_uring` SQE operation. -/
+inductive CoreOp where
+  | nop
+  | read       (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | write      (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | readFixed  (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | writeFixed (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | accept     (fd : Int32) (flags : UInt32 := 0)
+  | recv       (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  | send       (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  | close      (fd : Int32)
+  | asyncCancel (targetToken : UInt64) (flags : UInt32 := 0)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Encode a typed `CoreOp` + generational `userData` token into the 64-byte `RawSqe`. -/
+def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) : RawSqe :=
+  match op with
+  | .nop =>
+    { opcode := Opcode.nop.toUInt8, fd := -1, userData := userData }
+  | .read fd addr len offset =>
+    { opcode := Opcode.read.toUInt8, fd := fd, addr := addr, len := len,
+      off := offset, userData := userData }
+  | .write fd addr len offset =>
+    { opcode := Opcode.write.toUInt8, fd := fd, addr := addr, len := len,
+      off := offset, userData := userData }
+  | .readFixed fd bufIdx addr len offset =>
+    { opcode := Opcode.readFixed.toUInt8, fd := fd, addr := addr, len := len,
+      off := offset, bufIndex := bufIdx, userData := userData }
+  | .writeFixed fd bufIdx addr len offset =>
+    { opcode := Opcode.writeFixed.toUInt8, fd := fd, addr := addr, len := len,
+      off := offset, bufIndex := bufIdx, userData := userData }
+  | .accept fd flags =>
+    { opcode := Opcode.accept.toUInt8, fd := fd, addr := 0, off := 0,
+      opFlags := flags, userData := userData }
+  | .recv fd addr len flags =>
+    { opcode := Opcode.recv.toUInt8, fd := fd, addr := addr, len := len,
+      opFlags := flags, userData := userData }
+  | .send fd addr len flags =>
+    { opcode := Opcode.send.toUInt8, fd := fd, addr := addr, len := len,
+      opFlags := flags, userData := userData }
+  | .close fd =>
+    { opcode := Opcode.close.toUInt8, fd := fd, userData := userData }
+  | .asyncCancel targetToken flags =>
+    { opcode := Opcode.asyncCancel.toUInt8, fd := -1, addr := targetToken,
+      opFlags := flags, userData := userData }
+
+/-- Metadata tracked for each in-flight submission in `InFlightTable`. -/
+structure InFlightEntry (α : Type) where
+  op         : CoreOp
+  bufSlot    : Option SlotId := none
+  cancelling : Bool := false
+  payload    : α
+  deriving Repr, Inhabited
+
+/-- Single slot inside the generational slab table. -/
+structure TableSlot (α : Type) where
+  gen   : UInt32 := 1
+  entry : Option (InFlightEntry α) := none
+  deriving Repr
+
+/--
+  Generational slab table mapping 64-bit `user_data` tokens back to in-flight
+  operations. Each reuse increments `gen` (wrapping past 0 → 1), ensuring any
+  stale or duplicate completion token is immediately detected (ABA prevention).
+-/
+structure InFlightTable (α : Type) where
+  slots    : Array (TableSlot α)
+  freeList : List UInt32
+  inFlight : Nat := 0
+  deriving Repr
+
+namespace InFlightTable
+
+def init (capacity : Nat) : InFlightTable α :=
+  { slots    := Array.replicate capacity {}
+    freeList := (List.range capacity).map UInt32.ofNat
+    inFlight := 0 }
+
+def capacity (t : InFlightTable α) : Nat := t.slots.size
+
+private def nextGen (g : UInt32) : UInt32 :=
+  let g' := g + 1
+  if g' == 0 then 1 else g'
+
+/-- Allocate a fresh generational token and store `entry`. -/
+def insert (t : InFlightTable α) (entry : InFlightEntry α) : Option (UInt64 × InFlightTable α) :=
+  match t.freeList with
+  | [] => none
+  | idx :: rest =>
+    if h : idx.toNat < t.slots.size then
+      let oldSlot := t.slots[idx.toNat]
+      let g := oldSlot.gen
+      let tok := UserData.pack g idx
+      let newSlot : TableSlot α := { gen := g, entry := some entry }
+      some (tok, {
+        slots    := t.slots.set idx.toNat newSlot
+        freeList := rest
+        inFlight := t.inFlight + 1
+      })
+    else
+      none
+
+/-- Lookup an active entry by generational token without removing it. -/
+def lookup (t : InFlightTable α) (tok : UInt64) : Option (InFlightEntry α) :=
+  let idx := (UserData.slotIdx tok).toNat
+  let g := UserData.gen tok
+  match t.slots[idx]? with
+  | some slot =>
+    if slot.gen == g then slot.entry else none
+  | none => none
+
+/-- Mark an in-flight entry as `cancelling` (keeps it occupied until its original CQE arrives). -/
+def markCancelling (t : InFlightTable α) (tok : UInt64) : Except String (InFlightTable α) :=
+  let idx := (UserData.slotIdx tok).toNat
+  let g := UserData.gen tok
+  if h : idx < t.slots.size then
+    let slot := t.slots[idx]
+    if slot.gen != g then
+      .error s!"InFlightTable.markCancelling: stale generation for slot {idx}"
+    else
+      match slot.entry with
+      | none => .error s!"InFlightTable.markCancelling: slot {idx} is empty"
+      | some e =>
+        .ok { t with slots := t.slots.set idx { slot with entry := some { e with cancelling := true } } }
+  else
+    .error s!"InFlightTable.markCancelling: slot {idx} out of bounds"
+
+/--
+  Complete and remove an entry matching `tok`.
+  Advances the slot's generation counter and returns the slot to `freeList`.
+  Rejects any unknown, already-completed, or wrong-generation token.
+-/
+def complete (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntry α × InFlightTable α) :=
+  let idx := (UserData.slotIdx tok).toNat
+  let g := UserData.gen tok
+  if h : idx < t.slots.size then
+    let slot := t.slots[idx]
+    if slot.gen != g then
+      .error s!"InFlightTable.complete: generation mismatch at slot {idx} (got {g}, expected {slot.gen})"
+    else
+      match slot.entry with
+      | none => .error s!"InFlightTable.complete: duplicate/empty completion at slot {idx}"
+      | some e =>
+        let cleared : TableSlot α := { gen := nextGen slot.gen, entry := none }
+        .ok (e, {
+          slots    := t.slots.set idx cleared
+          freeList := UserData.slotIdx tok :: t.freeList
+          inFlight := t.inFlight - 1
+        })
+  else
+    .error s!"InFlightTable.complete: slot {idx} out of bounds (cap={t.slots.size})"
+
+end InFlightTable
+
+/-- Result returned by `CoreEngine.reapOne` / `reapAll`. -/
+structure CompletedOp (α : Type) where
+  token : UInt64
+  cqe   : RawCqe
+  entry : InFlightEntry α
+  deriving Repr, Inhabited
+
+/--
+  Core SPSC ring engine combining `RingState` and generational `InFlightTable`,
+  enforcing CQ admission control (`inFlight < cqGeom.cap`) to avoid CQ overflow.
+  Generic over any `[Monad m] [RingMem m]`.
+-/
+structure CoreEngine (α : Type) where
+  ring  : RingState
+  table : InFlightTable α
+  deriving Repr
+
+namespace CoreEngine
+
+def init {m : Type → Type} [Monad m] [RingMem m] (tableCap? : Option Nat := none) :
+    m (CoreEngine α) := do
+  let r ← RingState.init
+  let cap := tableCap?.getD r.cqGeom.cap
+  return { ring := r, table := InFlightTable.init cap }
+
+def inFlightCount (eng : CoreEngine α) : Nat := eng.table.inFlight
+
+/--
+  Prepare and enqueue a typed `CoreOp` into the SQ ring (zero syscalls).
+  Enforces admission control: returns `.error` if table is full or SQ has no free slot.
+-/
+def submitOp {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) (op : CoreOp) (payload : α) (bufSlot : Option SlotId := none) :
+    m (Except String (UInt64 × CoreEngine α)) := do
+  if eng.table.inFlight ≥ eng.ring.cqGeom.cap then
+    return .error "CQ admission bound reached; reap completions before submitting more ops"
+  let entry : InFlightEntry α := { op := op, bufSlot := bufSlot, payload := payload }
+  match eng.table.insert entry with
+  | none => return .error "InFlightTable full"
+  | some (tok, table') =>
+    let sqe := op.toRawSqe tok
+    match ← eng.ring.tryPushSqe sqe with
+    | none => return .error "SQ ring full; call flush before submitting more ops"
+    | some ring' => return .ok (tok, { ring := ring', table := table' })
+
+/--
+  Enqueue an `IORING_OP_ASYNC_CANCEL` targeting an in-flight token `targetToken`.
+  Marks `targetToken` as cancelling in `InFlightTable` while keeping its slot alive
+  until its original CQE arrives.
+-/
+def submitCancel {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) (targetToken : UInt64) (payload : α) :
+    m (Except String (UInt64 × CoreEngine α)) := do
+  match eng.table.markCancelling targetToken with
+  | .error e => return .error e
+  | .ok tableMarked =>
+    let engMarked := { eng with table := tableMarked }
+    engMarked.submitOp (.asyncCancel targetToken) payload none
+
+/-- Publish prepared SQEs via `store_release(sq_tail)` and invoke `io_uring_enter`. -/
+def flush {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) (minComplete : UInt32 := 0) :
+    m (Except String (UInt32 × CoreEngine α)) := do
+  match ← eng.ring.submitAndWait minComplete with
+  | .error e => return .error e
+  | .ok (n, ring') => return .ok (n, { eng with ring := ring' })
+
+/-- Try to reap a single CQE and match it against `InFlightTable`. -/
+def reapOne {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) : m (Except String (Option (CompletedOp α × CoreEngine α))) := do
+  match ← eng.ring.tryPopCqe with
+  | none => return .ok none
+  | some (cqe, ring') =>
+    match eng.table.complete cqe.userData with
+    | .error e => return .error e
+    | .ok (entry, table') =>
+      return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
+                        { ring := ring', table := table' }))
+
+/-- Drain all currently available CQEs in the CQ ring. -/
+def reapAll {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) : m (Except String (List (CompletedOp α) × CoreEngine α)) := do
+  let mut cur := eng
+  let mut acc : List (CompletedOp α) := []
+  let mut fuel := eng.ring.cqGeom.cap + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    match ← cur.reapOne with
+    | .error e => return .error e
+    | .ok none => return .ok (acc.reverse, cur)
+    | .ok (some (comp, cur')) =>
+      acc := comp :: acc
+      cur := cur'
+  return .ok (acc.reverse, cur)
+
+end CoreEngine
+
+end Uring

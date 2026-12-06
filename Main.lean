@@ -1,22 +1,45 @@
 /-
   Main.lean
 
-  M0 verification & smoke-test suite:
-    Runs the exact same generic `RingMem` NOP round-trip protocol against:
-      1. Pure kernel simulator (FIFO, multi-wraparound)
-      2. Pure kernel simulator (LIFO adversarial completion reordering)
-      3. Pure kernel simulator (CQ overflow / IORING_FEAT_NODROP flush)
-      4. Real Linux io_uring via minimal C FFI shim (1,000 batched NOPs)
+  M0 + M1 verification & integration test suite:
+    - M0: Sim FIFO/LIFO/CQ-overflow + Linux 1,000 batched NOPs
+    - M1.1: CoreEngine + generational InFlightTable out-of-order stress & ABA rejection
+    - M1.2: Linux file IORING_OP_WRITE / IORING_OP_READ / IORING_OP_CLOSE
+    - M1.3: Linux RegionPool + IORING_REGISTER_BUFFERS + pipelined WRITE_FIXED / READ_FIXED
+    - M1.4: Linux loopback TCP IORING_OP_ACCEPT / SEND / RECV / CLOSE
+    - M1.5: Linux pipe IORING_OP_ASYNC_CANCEL + buffer ownership enforcement
 -/
 import Uring
 
 open Uring
 
-/--
-  Generic NOP round-trip driver parameterized over ANY `RingMem` backend.
-  Submits `totalOps` NOPs in batches of `batchSize` with unique generational
-  `user_data` tokens and verifies every token returns `res == 0` exactly once.
--/
+/-- Helper: unwrap an `Except String α` inside any `MonadLiftT IO m`. -/
+private def expectOk {α : Type} (label : String) : Except String α → IO α
+  | .ok a    => return a
+  | .error e => throw (IO.userError s!"{label}: {e}")
+
+/-- Helper: submit + wait until `target` completions have been reaped from `CoreEngine`. -/
+private def drainUntil {α : Type} (eng : CoreEngine α) (target : Nat) :
+    LinuxM (List (CompletedOp α) × CoreEngine α) := do
+  let mut cur := eng
+  let mut collected : List (CompletedOp α) := []
+  let mut guard : Nat := 100
+  while collected.length < target && guard > 0 do
+    guard := guard - 1
+    let need := UInt32.ofNat (target - collected.length)
+    match ← cur.flush need with
+    | .error e => throw (IO.userError s!"drainUntil.flush: {e}")
+    | .ok (_, cur') => cur := cur'
+    match ← cur.reapAll with
+    | .error e => throw (IO.userError s!"drainUntil.reapAll: {e}")
+    | .ok (batch, cur') =>
+      cur := cur'
+      collected := collected ++ batch
+  if collected.length < target then
+    throw (IO.userError s!"drainUntil: timed out waiting for {target} CQEs (got {collected.length})")
+  return (collected, cur)
+
+/-- M0 generic NOP round-trip driver over any `RingMem`. -/
 def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
     (totalOps batchSize : Nat) : m (Except String Nat) := do
   let mut st ← RingState.init
@@ -27,8 +50,6 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
 
   while reaped < totalOps && guard > 0 do
     guard := guard - 1
-
-    -- Enqueue up to `batchSize` NOPs into the SQ ring (zero syscalls while filling)
     let mut pushedThisRound : Nat := 0
     while submitted < totalOps && pushedThisRound < batchSize do
       let tok := UserData.pack (UInt32.ofNat (submitted + 1)) (UInt32.ofNat submitted)
@@ -37,16 +58,13 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
         st := st'
         submitted := submitted + 1
         pushedThisRound := pushedThisRound + 1
-      | none =>
-        break
+      | none => break
 
-    -- Publish SQEs via store_release(sq_tail) and invoke io_uring_enter
     let minComplete : UInt32 := if submitted > reaped then 1 else 0
     match ← st.submitAndWait minComplete with
     | .error e => return .error s!"submitAndWait failed: {e}"
     | .ok (_, st') => st := st'
 
-    -- Reap all currently ready CQEs
     let mut draining := true
     while draining do
       match ← st.tryPopCqe with
@@ -58,7 +76,7 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
         let idx := (UserData.slotIdx cqe.userData).toNat
         let expectedGen := UInt32.ofNat (idx + 1)
         if UserData.gen cqe.userData != expectedGen then
-          return .error s!"Corrupted generation for slot {idx}: got {UserData.gen cqe.userData}"
+          return .error s!"Corrupted generation for slot {idx}"
         if h : idx < seen.size then
           if seen[idx] then
             return .error s!"Duplicate CQE for token {idx}"
@@ -71,37 +89,373 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
     return .error s!"Expected {totalOps} completions, got {reaped}"
   return .ok reaped
 
-def main : IO UInt32 := do
-  IO.println "=== M0: lean-io-uring smoke tests ==="
+/-- M1.1: CoreEngine + generational InFlightTable out-of-order stress & ABA check on SimM. -/
+def testCoreEngineSim : IO Unit := do
+  let g8 : RingGeom := ⟨3, by decide, by decide⟩
+  let g16 : RingGeom := ⟨4, by decide, by decide⟩
+  let driver : SimM (Except String Nat) := do
+    let mut eng ← CoreEngine.init (α := Nat)
+    let mut seen : Array Bool := Array.replicate 200 false
+    let mut nextId : Nat := 0
+    let mut totalReaped : Nat := 0
+    let mut firstTok : UInt64 := 0
 
-  -- 1. Simulator (FIFO, 25x wrap-around on 4-entry SQ)
+    while totalReaped < 200 do
+      let mut pushed := 0
+      while nextId < 200 && pushed < 8 do
+        match ← eng.submitOp .nop nextId with
+        | .error e => return .error e
+        | .ok (tok, eng') =>
+          if nextId == 0 then firstTok := tok
+          eng := eng'
+          nextId := nextId + 1
+          pushed := pushed + 1
+
+      match ← eng.flush 1 with
+      | .error e => return .error e
+      | .ok (_, eng') => eng := eng'
+
+      match ← eng.reapAll with
+      | .error e => return .error e
+      | .ok (comps, eng') =>
+        eng := eng'
+        for comp in comps do
+          if !comp.cqe.isOk then return .error s!"Sim NOP failed: {comp.cqe.res}"
+          let pid := comp.entry.payload
+          if h : pid < seen.size then
+            if seen[pid] then return .error s!"Duplicate payload {pid}"
+            seen := seen.set pid true
+            totalReaped := totalReaped + 1
+          else
+            return .error s!"Payload {pid} out of bounds"
+
+    if eng.inFlightCount != 0 then
+      return .error s!"Expected 0 in-flight at end, got {eng.inFlightCount}"
+
+    -- ABA test: re-completing stale `firstTok` (old generation) MUST be rejected!
+    match eng.table.complete firstTok with
+    | .ok _ => return .error "ABA bug: stale generational token was accepted!"
+    | .error _ => return .ok totalReaped
+
+  let (res, _) := driver.run (SimWorld.mkInit g8 g16 .lifo)
+  let n ← expectOk "CoreEngine Sim LIFO + ABA" res
+  IO.println s!"[PASS] M1.1 CoreEngine LIFO stress + generational ABA rejection (ops={n})"
+
+/-- M1.2: Linux file IORING_OP_WRITE, IORING_OP_READ, and IORING_OP_CLOSE. -/
+def testLinuxFileRW : IO Unit := do
+  let path := "/tmp/lean_uring_m1_rw.bin"
+  let payload := "Hello from lean-io-uring M1 (read/write/close over shared SQ/CQ rings)!".toUTF8
+  let ring ← LinuxRing.openRing 16
+  let pool0 ← RegionPool.create 2 4096
+  let some (wSlot, pool1) := pool0.alloc | throw (IO.userError "alloc wSlot failed")
+  let some (rSlot, pool2) := pool1.alloc | throw (IO.userError "alloc rSlot failed")
+
+  let _ ← expectOk "writeBytes" (← pool2.writeBytes wSlot payload)
+  let wAddr ← pool2.slotAddr wSlot
+  let rAddr ← pool2.slotAddr rSlot
+
+  let fd ← Posix.openFile path (Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc)
+  let poolDone ← (show LinuxM RegionPool from do
+    let mut pool := pool2
+    let mut eng ← CoreEngine.init (α := String)
+    -- 1. WRITE
+    let (wTok, eng1) ← expectOk "submit write" (← eng.submitOp (.write fd wAddr payload.size.toUInt32 0) "write" (some wSlot))
+    pool ← expectOk "markInFlight wSlot" (pool.markInFlight wSlot wTok)
+    let (wComps, eng2) ← drainUntil eng1 1
+    let wComp := wComps[0]!
+    if wComp.cqe.res.toInt != payload.size then
+      throw (IO.userError s!"write returned {wComp.cqe.res}, expected {payload.size}")
+    pool ← expectOk "reclaim wSlot" (pool.reclaimFromKernel wSlot wTok)
+
+    -- 2. READ back at offset 0
+    let (rTok, eng3) ← expectOk "submit read" (← eng2.submitOp (.read fd rAddr payload.size.toUInt32 0) "read" (some rSlot))
+    pool ← expectOk "markInFlight rSlot" (pool.markInFlight rSlot rTok)
+    let (rComps, eng4) ← drainUntil eng3 1
+    let rComp := rComps[0]!
+    if rComp.cqe.res.toInt != payload.size then
+      throw (IO.userError s!"read returned {rComp.cqe.res}, expected {payload.size}")
+    pool ← expectOk "reclaim rSlot" (pool.reclaimFromKernel rSlot rTok)
+
+    -- 3. Verify bytes match
+    let readBack ← expectOk "readBytes" (← pool.readBytes rSlot payload.size.toUInt32)
+    if readBack != payload then
+      throw (IO.userError "M1.2 payload mismatch!")
+
+    -- 4. CLOSE fd via IORING_OP_CLOSE
+    let (_, eng5) ← expectOk "submit close" (← eng4.submitOp (.close fd) "close")
+    let (cComps, eng6) ← drainUntil eng5 1
+    if !cComps[0]!.cqe.isOk then
+      throw (IO.userError s!"close failed: {cComps[0]!.cqe.res}")
+    if eng6.inFlightCount != 0 then
+      throw (IO.userError "inFlightCount != 0 after close")
+    return pool
+  ).run ring
+
+  let pool3 ← expectOk "release wSlot" (poolDone.release wSlot)
+  let pool4 ← expectOk "release rSlot" (pool3.release rSlot)
+  pool4.destroy
+  ring.close
+  IO.println s!"[PASS] M1.2 Linux file WRITE + READ + CLOSE ({payload.size} bytes verified)"
+
+/-- M1.3: Linux RegionPool + IORING_REGISTER_BUFFERS + pipelined WRITE_FIXED / READ_FIXED. -/
+def testLinuxFixedBuffers : IO Unit := do
+  let path := "/tmp/lean_uring_m1_fixed.bin"
+  let numChunks : Nat := 8
+  let chunkSize : UInt32 := 4096
+  let ring ← LinuxRing.openRing 32
+  let mut pool0 ← RegionPool.create (UInt32.ofNat numChunks) chunkSize
+  pool0 ← pool0.register ring
+
+  let fd ← Posix.openFile path (Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc)
+
+  -- Check out all 8 slots and fill each with a distinct deterministic pattern
+  let mut slots : Array SlotId := #[]
+  for i in [:numChunks] do
+    let some (s, pool') := pool0.alloc | throw (IO.userError s!"alloc slot {i} failed")
+    pool0 := pool'
+    slots := slots.push s
+    let mut buf := ByteArray.emptyWithCapacity chunkSize.toNat
+    for j in [:chunkSize.toNat] do
+      buf := buf.push (UInt8.ofNat ((i * 37 + j) % 251))
+    let _ ← expectOk s!"writeBytes chunk {i}" (← pool0.writeBytes s buf)
+
+  let poolDone ← (show LinuxM RegionPool from do
+    let mut pool := pool0
+    let mut eng ← CoreEngine.init (α := Nat)
+    -- Submit all 8 WRITE_FIXED ops in ONE batched io_uring_enter!
+    for i in [:numChunks] do
+      let s := slots[i]!
+      let addr ← pool.slotAddr s
+      let off := UInt64.ofNat (i * chunkSize.toNat)
+      let (tok, eng') ← expectOk s!"submit writeFixed {i}"
+        (← eng.submitOp (.writeFixed fd s.toBufIndex addr chunkSize off) i (some s))
+      eng := eng'
+      pool ← expectOk s!"markInFlight writeFixed {i}" (pool.markInFlight s tok)
+
+    let (wComps, eng1) ← drainUntil eng numChunks
+    eng := eng1
+    for c in wComps do
+      if c.cqe.res.toInt != chunkSize.toNat then
+        throw (IO.userError s!"writeFixed chunk {c.entry.payload} returned {c.cqe.res}")
+      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      pool ← expectOk "reclaim writeFixed" (pool.reclaimFromKernel s c.token)
+
+    -- Zero out all 8 slots, then read back in reverse slot assignment via batched READ_FIXED!
+    let zeros := ByteArray.mk (Array.replicate chunkSize.toNat 0)
+    for s in slots do
+      let _ ← expectOk "zero slot" (← pool.writeBytes s zeros)
+
+    for i in [:numChunks] do
+      let s := slots[numChunks - 1 - i]!
+      let addr ← pool.slotAddr s
+      let off := UInt64.ofNat (i * chunkSize.toNat)
+      let (tok, eng') ← expectOk s!"submit readFixed {i}"
+        (← eng.submitOp (.readFixed fd s.toBufIndex addr chunkSize off) i (some s))
+      eng := eng'
+      pool ← expectOk s!"markInFlight readFixed {i}" (pool.markInFlight s tok)
+
+    let (rComps, eng2) ← drainUntil eng numChunks
+    eng := eng2
+    for c in rComps do
+      if c.cqe.res.toInt != chunkSize.toNat then
+        throw (IO.userError s!"readFixed chunk {c.entry.payload} returned {c.cqe.res}")
+      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      pool ← expectOk "reclaim readFixed" (pool.reclaimFromKernel s c.token)
+      let bs ← expectOk "readBytes fixed" (← pool.readBytes s chunkSize)
+      let chunkIdx := c.entry.payload
+      for j in [:chunkSize.toNat] do
+        let expected := UInt8.ofNat ((chunkIdx * 37 + j) % 251)
+        if bs[j]! != expected then
+          throw (IO.userError s!"fixed chunk {chunkIdx} byte {j} mismatch")
+
+    -- Close fd via IORING_OP_CLOSE
+    let (_, eng3) ← expectOk "submit close" (← eng.submitOp (.close fd) 999)
+    let (cComps, eng4) ← drainUntil eng3 1
+    if !cComps[0]!.cqe.isOk then
+      throw (IO.userError s!"close failed: {cComps[0]!.cqe.res}")
+    if eng4.inFlightCount != 0 then
+      throw (IO.userError "inFlightCount != 0")
+    return pool
+  ).run ring
+
+  let mut poolFinal := poolDone
+  for s in slots do
+    poolFinal ← expectOk "release fixed slot" (poolFinal.release s)
+  if poolFinal.state.freeCount != numChunks || poolFinal.state.inFlightCount != 0 then
+    throw (IO.userError "RegionPool slot leak detected!")
+  poolFinal ← poolFinal.unregister ring
+  poolFinal.destroy
+  ring.close
+  IO.println s!"[PASS] M1.3 Linux IORING_REGISTER_BUFFERS + batched WRITE_FIXED/READ_FIXED ({numChunks * chunkSize.toNat} bytes)"
+
+/-- M1.4: Linux loopback TCP IORING_OP_ACCEPT + SEND + RECV + CLOSE. -/
+def testLinuxTcpSockets : IO Unit := do
+  let ring ← LinuxRing.openRing 16
+  let pool0 ← RegionPool.create 2 1024
+  let some (txSlot, pool1) := pool0.alloc | throw (IO.userError "alloc txSlot failed")
+  let some (rxSlot, pool2) := pool1.alloc | throw (IO.userError "alloc rxSlot failed")
+
+  let msg := "PING_LEAN_IO_URING_TCP_M1".toUTF8
+  let _ ← expectOk "writeBytes tcp msg" (← pool2.writeBytes txSlot msg)
+  let txAddr ← pool2.slotAddr txSlot
+  let rxAddr ← pool2.slotAddr rxSlot
+
+  let (listenFd, port) ← Posix.tcpListen 0 16
+
+  let poolDone ← (show LinuxM RegionPool from do
+    let mut pool := pool2
+    let mut eng ← CoreEngine.init (α := String)
+    -- 1. Post ACCEPT SQE and flush (non-blocking), then connect client on loopback
+    let (_, eng1) ← expectOk "submit accept" (← eng.submitOp (.accept listenFd) "accept")
+    let (_, eng2) ← expectOk "flush accept" (← eng1.flush 0)
+    let clientFd ← Posix.tcpConnectLoopback port
+    let (aComps, eng3) ← drainUntil eng2 1
+    if !aComps[0]!.cqe.isOk then
+      throw (IO.userError s!"accept failed: {aComps[0]!.cqe.res}")
+    let serverFd := aComps[0]!.cqe.res
+
+    -- 2. Submit client SEND + server RECV in the SAME batch!
+    let (sTok, eng4) ← expectOk "submit send" (← eng3.submitOp (.send clientFd txAddr msg.size.toUInt32) "send" (some txSlot))
+    pool ← expectOk "markInFlight txSlot" (pool.markInFlight txSlot sTok)
+    let (rTok, eng5) ← expectOk "submit recv" (← eng4.submitOp (.recv serverFd rxAddr 1024) "recv" (some rxSlot))
+    pool ← expectOk "markInFlight rxSlot" (pool.markInFlight rxSlot rTok)
+
+    let (ioComps, eng6) ← drainUntil eng5 2
+    let mut recvBytes : Nat := 0
+    for c in ioComps do
+      if !c.cqe.isOk then
+        throw (IO.userError s!"TCP {c.entry.payload} failed: {c.cqe.res}")
+      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      pool ← expectOk s!"reclaim {c.entry.payload}" (pool.reclaimFromKernel s c.token)
+      if c.entry.payload == "recv" then
+        recvBytes := c.cqe.res.toNatClampNeg
+
+    if recvBytes != msg.size then
+      throw (IO.userError s!"TCP recv got {recvBytes} bytes, expected {msg.size}")
+    let received ← expectOk "readBytes tcp rx" (← pool.readBytes rxSlot recvBytes.toUInt32)
+    if received != msg then
+      throw (IO.userError "TCP payload mismatch!")
+
+    -- 3. Close all three sockets in a single batched IORING_OP_CLOSE!
+    let (_, eng7) ← expectOk "close serverFd" (← eng6.submitOp (.close serverFd) "close_srv")
+    let (_, eng8) ← expectOk "close clientFd" (← eng7.submitOp (.close clientFd) "close_cli")
+    let (_, eng9) ← expectOk "close listenFd" (← eng8.submitOp (.close listenFd) "close_lst")
+    let (clComps, eng10) ← drainUntil eng9 3
+    for c in clComps do
+      if !c.cqe.isOk then
+        throw (IO.userError s!"TCP {c.entry.payload} failed: {c.cqe.res}")
+    if eng10.inFlightCount != 0 then
+      throw (IO.userError "TCP inFlightCount != 0")
+    return pool
+  ).run ring
+
+  let pool3 ← expectOk "release txSlot" (poolDone.release txSlot)
+  let pool4 ← expectOk "release rxSlot" (pool3.release rxSlot)
+  pool4.destroy
+  ring.close
+  IO.println s!"[PASS] M1.4 Linux TCP ACCEPT + SEND + RECV + CLOSE (port={port}, {msg.size} bytes echoed)"
+
+/-- M1.5: Linux pipe IORING_OP_ASYNC_CANCEL + buffer ownership protection until CQE drain. -/
+def testLinuxAsyncCancel : IO Unit := do
+  let ring ← LinuxRing.openRing 16
+  let pool0 ← RegionPool.create 1 1024
+  let some (slot, pool1) := pool0.alloc | throw (IO.userError "alloc cancel slot failed")
+  let addr ← pool1.slotAddr slot
+  let (rfd, wfd) ← Posix.pipe
+
+  let poolDone ← (show LinuxM RegionPool from do
+    let mut pool := pool1
+    let mut eng ← CoreEngine.init (α := String)
+    -- 1. Submit a blocking READ on empty pipe (offset = 0)
+    let (readTok, eng1) ← expectOk "submit pipe read"
+      (← eng.submitOp (.read rfd addr 128 0) "pipe_read" (some slot))
+    pool ← expectOk "markInFlight pipe read" (pool.markInFlight slot readTok)
+    let (_, eng2) ← expectOk "flush pipe read" (← eng1.flush 0)
+
+    -- 2. Verify RegionPool REJECTS userspace access while slot is kernelInFlight!
+    match ← pool.readBytes slot 16 with
+    | .ok _ => throw (IO.userError "Ownership violation: readBytes succeeded while kernelInFlight!")
+    | .error _ => pure ()
+
+    -- 3. Submit IORING_OP_ASYNC_CANCEL targeting `readTok`
+    let (_, eng3) ← expectOk "submit asyncCancel" (← eng2.submitCancel readTok "cancel")
+    pool ← expectOk "markCancelling" (pool.markCancelling slot readTok)
+
+    -- 4. Verify RegionPool STILL rejects userspace access while cancelling (before CQE drain)!
+    match ← pool.readBytes slot 16 with
+    | .ok _ => throw (IO.userError "Ownership violation: readBytes succeeded while cancelling!")
+    | .error _ => pure ()
+
+    -- 5. Wait for BOTH CQEs (cancel CQE + original read CQE with -ECANCELED)
+    let (comps, eng4) ← drainUntil eng3 2
+    let mut sawCanceledRead := false
+    let mut sawCancelOk := false
+    for c in comps do
+      if c.token == readTok then
+        if c.cqe.errno? == some Errno.ecanceled then
+          sawCanceledRead := true
+        else
+          throw (IO.userError s!"Expected -ECANCELED for pipe read, got res={c.cqe.res}")
+        pool ← expectOk "reclaim canceled slot" (pool.reclaimFromKernel slot readTok)
+      else if c.entry.payload == "cancel" then
+        if c.cqe.isOk then
+          sawCancelOk := true
+        else
+          throw (IO.userError s!"asyncCancel returned error res={c.cqe.res}")
+
+    if !sawCanceledRead || !sawCancelOk then
+      throw (IO.userError s!"Missing expected cancel CQEs (read={sawCanceledRead}, cancel={sawCancelOk})")
+
+    -- 6. Now that CQE has drained and ownership is reclaimed, userspace access succeeds!
+    let _ ← expectOk "readBytes after drain" (← pool.readBytes slot 16)
+
+    -- 7. Close both pipe endpoints via IORING_OP_CLOSE
+    let (_, eng5) ← expectOk "close rfd" (← eng4.submitOp (.close rfd) "close_r")
+    let (_, eng6) ← expectOk "close wfd" (← eng5.submitOp (.close wfd) "close_w")
+    let (clComps, eng7) ← drainUntil eng6 2
+    for c in clComps do
+      if !c.cqe.isOk then throw (IO.userError s!"pipe close failed: {c.cqe.res}")
+    if eng7.inFlightCount != 0 then
+      throw (IO.userError "cancel test inFlightCount != 0")
+    return pool
+  ).run ring
+
+  let pool2 ← expectOk "release cancel slot" (poolDone.release slot)
+  pool2.destroy
+  ring.close
+  IO.println "[PASS] M1.5 Linux pipe IORING_OP_ASYNC_CANCEL + buffer ownership drain (-ECANCELED verified)"
+
+def main : IO UInt32 := do
+  IO.println "=== M0 + M1: lean-io-uring test suite ==="
+
+  -- M0 checks
   let g4 : RingGeom := ⟨2, by decide, by decide⟩
   let g8 : RingGeom := ⟨3, by decide, by decide⟩
   let (resFifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.mkInit g4 g8 .fifo)
-  match resFifo with
-  | .error e => IO.eprintln s!"[FAIL] Sim FIFO: {e}"; return 1
-  | .ok n => IO.println s!"[PASS] Sim FIFO (cap=4, 100 NOPs, 25x wrap-around): reaped={n}"
+  let nFifo ← expectOk "Sim FIFO" resFifo
+  IO.println s!"[PASS] M0.1 Sim FIFO (cap=4, 100 NOPs, 25x wrap-around): reaped={nFifo}"
 
-  -- 2. Simulator (LIFO adversarial reordering)
   let (resLifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.mkInit g4 g8 .lifo)
-  match resLifo with
-  | .error e => IO.eprintln s!"[FAIL] Sim LIFO: {e}"; return 1
-  | .ok n => IO.println s!"[PASS] Sim LIFO adversarial reorder (100 NOPs): reaped={n}"
+  let nLifo ← expectOk "Sim LIFO" resLifo
+  IO.println s!"[PASS] M0.2 Sim LIFO adversarial reorder (100 NOPs): reaped={nLifo}"
 
-  -- 3. Simulator (CQ overflow / NODROP semantics: sqCap=8 > cqCap=4)
   let (resOvf, _) := (runNopRoundTrip (m := SimM) 64 8).run (SimWorld.mkInit g8 g4 .lifo)
-  match resOvf with
-  | .error e => IO.eprintln s!"[FAIL] Sim CQ overflow: {e}"; return 1
-  | .ok n => IO.println s!"[PASS] Sim CQ overflow/NODROP (sq=8, cq=4, 64 NOPs): reaped={n}"
+  let nOvf ← expectOk "Sim CQ overflow" resOvf
+  IO.println s!"[PASS] M0.3 Sim CQ overflow/NODROP (sq=8, cq=4, 64 NOPs): reaped={nOvf}"
 
-  -- 4. Real Linux io_uring via minimal C shim
   let ring ← LinuxRing.openRing 8
   IO.println s!"[INFO] Linux io_uring opened: sq_entries={ring.sqGeom.cap}, cq_entries={ring.cqGeom.cap}, no_sqarray={ring.noSqArr}, features=0x{String.ofList (Nat.toDigits 16 ring.features.toNat)}"
   let resLinux ← (runNopRoundTrip (m := LinuxM) 1000 8).run ring
   ring.close
-  match resLinux with
-  | .error e => IO.eprintln s!"[FAIL] Linux io_uring NOP round-trip: {e}"; return 1
-  | .ok n => IO.println s!"[PASS] Linux io_uring (cap=8, 1000 NOPs, 125x wrap-around): reaped={n}"
+  let nLinux ← expectOk "Linux NOP round-trip" resLinux
+  IO.println s!"[PASS] M0.4 Linux io_uring (cap=8, 1000 NOPs, 125x wrap-around): reaped={nLinux}"
 
-  IO.println "=== All M0 checks passed ==="
+  -- M1 checks
+  testCoreEngineSim
+  testLinuxFileRW
+  testLinuxFixedBuffers
+  testLinuxTcpSockets
+  testLinuxAsyncCancel
+
+  IO.println "=== All M0 + M1 checks passed ==="
   return 0

@@ -2,6 +2,7 @@
  * Compile-time & runtime ABI verification against <linux/io_uring.h>.
  * Ensures Uring/ABI.lean and c/uring_shim.c match the Linux kernel ABI exactly.
  */
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,13 @@ _Static_assert(IORING_FEAT_SINGLE_MMAP == (1U << 0),  "IORING_FEAT_SINGLE_MMAP")
 _Static_assert(IORING_FEAT_NODROP      == (1U << 1),  "IORING_FEAT_NODROP");
 _Static_assert(IORING_ENTER_GETEVENTS  == (1U << 0),  "IORING_ENTER_GETEVENTS");
 _Static_assert(IORING_SQ_CQ_OVERFLOW   == (1U << 1),  "IORING_SQ_CQ_OVERFLOW");
+
+/* Registration opcodes and standard Linux errno values used in Uring/ABI.lean */
+_Static_assert(IORING_REGISTER_BUFFERS   == 0,   "IORING_REGISTER_BUFFERS");
+_Static_assert(IORING_UNREGISTER_BUFFERS == 1,   "IORING_UNREGISTER_BUFFERS");
+_Static_assert(EINTR                     == 4,   "EINTR");
+_Static_assert(EAGAIN                    == 11,  "EAGAIN");
+_Static_assert(ECANCELED                 == 125, "ECANCELED");
 
 int main(void) {
     printf("abi_check: all io_uring ABI static assertions passed (sqe=%zuB, cqe=%zuB)\n",

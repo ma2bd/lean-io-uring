@@ -1,8 +1,11 @@
 /-
   Uring/FFI.lean
 
-  Lean 4 bindings to the minimal C shim (`c/uring_shim.c`) and the Linux
-  `RingMem` instance backed by real `mmap`'d kernel `io_uring` rings.
+  Lean 4 bindings to the minimal C shim (`c/uring_shim.c`):
+    - `RawRing` external class + `LinuxRing` `RingMem` instance
+    - `RawRegion` external class (page-aligned pinned fixed-buffer arena)
+    - `IORING_REGISTER_BUFFERS` / `IORING_UNREGISTER_BUFFERS`
+    - Minimal POSIX fd, pipe, and loopback TCP helpers
 -/
 import Uring.ABI
 import Uring.RingMem
@@ -15,6 +18,13 @@ private opaque RawRingPointed : NonemptyType
 def RawRing : Type := RawRingPointed.type
 
 instance : Nonempty RawRing := RawRingPointed.property
+
+private opaque RawRegionPointed : NonemptyType
+
+/-- Opaque handle wrapping the C `raw_region_t` page-aligned mmap'd arena. -/
+def RawRegion : Type := RawRegionPointed.type
+
+instance : Nonempty RawRegion := RawRegionPointed.property
 
 namespace RawRing
 
@@ -78,7 +88,96 @@ opaque cqeFlags (ring : @& RawRing) (slotIdx : UInt32) : BaseIO UInt32
 @[extern "lean_uring_enter"]
 opaque enter (ring : @& RawRing) (toSubmit minComplete flags : UInt32) : IO UInt32
 
+@[extern "lean_uring_register_buffers"]
+opaque registerBuffers (ring : @& RawRing) (region : @& RawRegion) : IO Unit
+
+@[extern "lean_uring_unregister_buffers"]
+opaque unregisterBuffers (ring : @& RawRing) : IO Unit
+
 end RawRing
+
+namespace RawRegion
+
+@[extern "lean_uring_region_alloc"]
+opaque alloc (slotCount : UInt32) (slotSize : UInt32) : IO RawRegion
+
+@[extern "lean_uring_region_free"]
+opaque free (region : @& RawRegion) : BaseIO Unit
+
+@[extern "lean_uring_region_slot_addr"]
+opaque slotAddr (region : @& RawRegion) (slotIdx : UInt32) : BaseIO UInt64
+
+@[extern "lean_uring_region_write_bytes"]
+opaque writeBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
+    (data : @& ByteArray) : IO Unit
+
+@[extern "lean_uring_region_read_bytes"]
+opaque readBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
+    (len : UInt32) : IO ByteArray
+
+end RawRegion
+
+/- Portable POSIX file/pipe/socket helpers (implemented in `c/uring_shim.c`). -/
+namespace Posix
+
+namespace OpenFlags
+def rdonly : UInt32 := 0
+def wronly : UInt32 := 1
+def rdwr   : UInt32 := 2
+def creat  : UInt32 := 4
+def trunc  : UInt32 := 8
+def direct : UInt32 := 16
+end OpenFlags
+
+@[extern "lean_uring_open_file"]
+private opaque openFileRaw (path : @& String) (flags : UInt32) (mode : UInt32) : IO UInt32
+
+def openFile (path : String) (flags : UInt32) (mode : UInt32 := 0o644) : IO Int32 := do
+  return (← openFileRaw path flags mode).toInt32
+
+@[extern "lean_uring_file_size"]
+private opaque fileSizeRaw (fdBits : UInt32) : IO UInt64
+
+def fileSize (fd : Int32) : IO UInt64 := fileSizeRaw fd.toUInt32
+
+@[extern "lean_uring_ftruncate"]
+private opaque ftruncateRaw (fdBits : UInt32) (size : UInt64) : IO Unit
+
+def ftruncate (fd : Int32) (size : UInt64) : IO Unit := ftruncateRaw fd.toUInt32 size
+
+@[extern "lean_uring_close_fd"]
+private opaque closeFdRaw (fdBits : UInt32) : IO Unit
+
+def closeFd (fd : Int32) : IO Unit := closeFdRaw fd.toUInt32
+
+@[extern "lean_uring_pipe"]
+private opaque pipeRaw (unused : UInt32) : IO UInt64
+
+/-- Create an OS pipe returning `(readFd, writeFd)`. -/
+def pipe : IO (Int32 × Int32) := do
+  let packed ← pipeRaw 0
+  let rfd := (packed >>> 32).toUInt32.toInt32
+  let wfd := packed.toUInt32.toInt32
+  return (rfd, wfd)
+
+@[extern "lean_uring_tcp_listen"]
+private opaque tcpListenRaw (port : UInt16) (backlog : UInt32) : IO UInt64
+
+/-- Create a listening loopback TCP socket (`port = 0` chooses an ephemeral port). -/
+def tcpListen (port : UInt16 := 0) (backlog : UInt32 := 128) : IO (Int32 × UInt16) := do
+  let packed ← tcpListenRaw port backlog
+  let fd := (packed >>> 32).toUInt32.toInt32
+  let boundPort := packed.toUInt16
+  return (fd, boundPort)
+
+@[extern "lean_uring_tcp_connect_loopback"]
+private opaque tcpConnectRaw (port : UInt16) : IO UInt32
+
+/-- Connect a TCP client socket to `127.0.0.1:port`. -/
+def tcpConnectLoopback (port : UInt16) : IO Int32 := do
+  return (← tcpConnectRaw port).toInt32
+
+end Posix
 
 /-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeom`. -/
 structure LinuxRing where
@@ -101,6 +200,12 @@ def openRing (entries : UInt32) (flags : UInt32 := 0) : IO LinuxRing := do
   let some cqG := RingGeom.ofEntries? cqE
     | do RawRing.close raw; throw (IO.userError s!"Unsupported cq_entries={cqE}")
   return { raw := raw, sqGeom := sqG, cqGeom := cqG, features := feats, noSqArr := noArr }
+
+def registerBuffers (r : LinuxRing) (reg : RawRegion) : IO Unit :=
+  RawRing.registerBuffers r.raw reg
+
+def unregisterBuffers (r : LinuxRing) : IO Unit :=
+  RawRing.unregisterBuffers r.raw
 
 def close (r : LinuxRing) : BaseIO Unit :=
   RawRing.close r.raw

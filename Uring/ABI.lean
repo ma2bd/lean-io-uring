@@ -119,6 +119,13 @@ def singleMmap : UInt32 := 1 -- IORING_FEAT_SINGLE_MMAP
 def nodrop     : UInt32 := 2 -- IORING_FEAT_NODROP
 end FeatureFlags
 
+/- Standard Linux errno constants (checked by `c/abi_check.c`). -/
+namespace Errno
+def eintr     : UInt32 := 4    -- EINTR
+def eagain    : UInt32 := 11   -- EAGAIN
+def ecanceled : UInt32 := 125  -- ECANCELED
+end Errno
+
 /- Generational `user_data` packing: `(generation <<< 32) ||| slotIdx` prevents ABA collisions. -/
 namespace UserData
 def pack (gen slotIdx : UInt32) : UInt64 :=

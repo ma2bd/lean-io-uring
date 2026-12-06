@@ -4,12 +4,13 @@
  * Design principle:
  *   This file contains ZERO ring queue-management logic. It exposes only:
  *     1. Raw Linux syscalls: io_uring_setup, io_uring_enter, io_uring_register
- *     2. mmap / munmap lifecycle wrapped in a Lean external class
+ *     2. mmap / munmap lifecycle wrapped in Lean external classes (RawRing, RawRegion)
  *     3. C11 acquire/release atomic index loads & stores on shared ring memory
  *     4. Flat 64-byte SQE slot write and 16-byte CQE slot reads
+ *     5. Minimal POSIX fd/socket setup helpers for file, pipe, and TCP demos
  *
  * All SPSC ring state transitions, modular index arithmetic, ownership tracking,
- * and batching live in Lean 4 (Uring/Core.lean), parameterized over RingMem.
+ * and batching live in Lean 4 (Uring/RingMem.lean, Uring/Region.lean, Uring/Core.lean).
  */
 
 #include <lean/lean.h>
@@ -23,9 +24,16 @@
 
 #ifdef __linux__
 
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <linux/io_uring.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifndef __NR_io_uring_setup
@@ -48,21 +56,28 @@ static inline int sys_io_uring_enter(int fd, unsigned to_submit,
                         flags, NULL, 0);
 }
 
+static inline int sys_io_uring_register(int fd, unsigned opcode,
+                                        const void *arg, unsigned nr_args) {
+    return (int)syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
+}
+
+/* =========================================================================
+ * 1. RawRing external class (mmap'd io_uring SQ/CQ rings)
+ * ========================================================================= */
+
 typedef struct {
     int ring_fd;
     bool closed;
 
-    /* mmap regions */
     void *sq_ring_ptr;
     size_t sq_ring_sz;
-    void *cq_ring_ptr;   /* == sq_ring_ptr when single_mmap is true */
+    void *cq_ring_ptr;
     size_t cq_ring_sz;
     bool single_mmap;
 
     struct io_uring_sqe *sqes;
     size_t sqes_sz;
 
-    /* Shared atomic pointers into the mmap'd ring pages */
     _Atomic uint32_t *sq_head;
     _Atomic uint32_t *sq_tail;
     _Atomic uint32_t *sq_flags;
@@ -124,15 +139,6 @@ static inline raw_ring_t *unbox_ring(b_lean_obj_arg obj) {
     return (raw_ring_t *)lean_get_external_data(obj);
 }
 
-/*
- * Setup a new io_uring instance.
- * Attempts IORING_SETUP_NO_SQARRAY first (Linux >= 6.6); falls back cleanly
- * to legacy identity sq_array initialization on older kernels.
- *
- * Lean signature:
- *   @[extern "lean_uring_setup"]
- *   opaque RawRing.setup (entries : UInt32) (flags : UInt32) : IO RawRing
- */
 LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
@@ -141,7 +147,6 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     p.flags = flags | IORING_SETUP_NO_SQARRAY;
     int fd = sys_io_uring_setup(entries, &p);
     if (fd < 0 && errno == EINVAL) {
-        /* Fallback for kernels < 6.6 that do not support NO_SQARRAY */
         want_no_sqarray = false;
         memset(&p, 0, sizeof(p));
         p.flags = flags;
@@ -152,7 +157,6 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
         return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
     }
 
-    /* Require IORING_FEAT_NODROP so the kernel never silently drops CQEs */
     if (!(p.features & IORING_FEAT_NODROP)) {
         close(fd);
         return lean_io_result_mk_error(
@@ -172,7 +176,6 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     size_t sq_sz = (size_t)p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
     size_t cq_sz = (size_t)p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
     if (want_no_sqarray) {
-        /* With NO_SQARRAY, sq_off.array is unused; ensure we map at least through flags/head/tail */
         size_t min_sq = (size_t)p.sq_off.flags + sizeof(uint32_t);
         if (sq_sz < min_sq) sq_sz = min_sq;
     }
@@ -232,7 +235,6 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     r->cq_entries = *(uint32_t *)(cq_base + p.cq_off.ring_entries);
     r->cq_mask    = *(uint32_t *)(cq_base + p.cq_off.ring_mask);
 
-    /* Legacy kernels without NO_SQARRAY: establish static identity mapping sq_array[i] = i */
     if (!want_no_sqarray) {
         uint32_t *sq_array = (uint32_t *)(sq_base + p.sq_off.array);
         for (uint32_t i = 0; i < r->sq_entries; i++) {
@@ -244,13 +246,11 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     return lean_io_result_mk_ok(obj);
 }
 
-/* Explicit close (idempotent; finalizer also closes if forgotten) */
 LEAN_EXPORT lean_obj_res lean_uring_close(b_lean_obj_arg ring_obj) {
     raw_ring_unmap_and_close(unbox_ring(ring_obj));
     return lean_box(0);
 }
 
-/* Ring geometry & metadata accessors (BaseIO UInt32 / Bool) */
 LEAN_EXPORT uint32_t lean_uring_sq_entries(b_lean_obj_arg ring_obj) {
     return unbox_ring(ring_obj)->sq_entries;
 }
@@ -267,10 +267,6 @@ LEAN_EXPORT uint8_t lean_uring_no_sqarray(b_lean_obj_arg ring_obj) {
     return unbox_ring(ring_obj)->no_sqarray ? 1 : 0;
 }
 
-/*
- * Atomic SPSC synchronization primitives (C11 acquire/release).
- * Notice these are BaseIO primitives with zero heap allocation.
- */
 LEAN_EXPORT uint32_t lean_uring_sq_load_head_acquire(b_lean_obj_arg ring_obj) {
     return atomic_load_explicit(unbox_ring(ring_obj)->sq_head, memory_order_acquire);
 }
@@ -293,9 +289,6 @@ LEAN_EXPORT lean_obj_res lean_uring_cq_store_head_release(b_lean_obj_arg ring_ob
     return lean_box(0);
 }
 
-/*
- * Non-atomic 64-byte SQE slot write (caller must hold ownership via RingMem protocol).
- */
 LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     b_lean_obj_arg ring_obj,
     uint32_t slot_idx,
@@ -326,9 +319,6 @@ LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     return lean_box(0);
 }
 
-/*
- * Non-atomic 16-byte CQE field readers (zero-allocation BaseIO primitives).
- */
 LEAN_EXPORT uint64_t lean_uring_cqe_user_data(b_lean_obj_arg ring_obj, uint32_t slot_idx) {
     raw_ring_t *r = unbox_ring(ring_obj);
     return r->cqes[slot_idx & r->cq_mask].user_data;
@@ -344,10 +334,6 @@ LEAN_EXPORT uint32_t lean_uring_cqe_flags(b_lean_obj_arg ring_obj, uint32_t slot
     return r->cqes[slot_idx & r->cq_mask].flags;
 }
 
-/*
- * io_uring_enter syscall wrapper.
- * Returns positive/zero submitted count as UInt32 in IO, or IO.Error on failure.
- */
 LEAN_EXPORT lean_obj_res lean_uring_enter(
     b_lean_obj_arg ring_obj,
     uint32_t to_submit,
@@ -366,13 +352,298 @@ LEAN_EXPORT lean_obj_res lean_uring_enter(
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ret));
 }
 
-#else /* Non-Linux stub (allows Lean library & proofs to compile and link on macOS) */
+/* =========================================================================
+ * 2. RawRegion external class (page-aligned pinned fixed-buffer arena)
+ * ========================================================================= */
 
-LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
-    (void)entries; (void)flags;
+typedef struct {
+    uint8_t *base;
+    size_t total_sz;
+    uint32_t slot_count;
+    uint32_t slot_size;
+    bool freed;
+} raw_region_t;
+
+static lean_external_class *g_raw_region_class = NULL;
+
+static void raw_region_unmap(raw_region_t *reg) {
+    if (!reg || reg->freed) return;
+    reg->freed = true;
+    if (reg->base && reg->base != MAP_FAILED) {
+        munmap(reg->base, reg->total_sz);
+        reg->base = NULL;
+    }
+}
+
+static void raw_region_finalize(void *data) {
+    raw_region_t *reg = (raw_region_t *)data;
+    raw_region_unmap(reg);
+    free(reg);
+}
+
+static void raw_region_foreach(void *data, b_lean_obj_arg f) {
+    (void)data;
+    (void)f;
+}
+
+static lean_external_class *get_raw_region_class(void) {
+    if (g_raw_region_class == NULL) {
+        g_raw_region_class = lean_register_external_class(raw_region_finalize, raw_region_foreach);
+    }
+    return g_raw_region_class;
+}
+
+static inline raw_region_t *unbox_region(b_lean_obj_arg obj) {
+    return (raw_region_t *)lean_get_external_data(obj);
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_region_alloc(uint32_t slot_count, uint32_t slot_size) {
+    if (slot_count == 0 || slot_size == 0) {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, lean_box(0)));
+    }
+    size_t total_sz = (size_t)slot_count * (size_t)slot_size;
+    void *ptr = mmap(NULL, total_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    raw_region_t *reg = (raw_region_t *)calloc(1, sizeof(raw_region_t));
+    if (!reg) {
+        munmap(ptr, total_sz);
+        return lean_io_result_mk_error(lean_decode_io_error(ENOMEM, lean_box(0)));
+    }
+    reg->base = (uint8_t *)ptr;
+    reg->total_sz = total_sz;
+    reg->slot_count = slot_count;
+    reg->slot_size = slot_size;
+    reg->freed = false;
+    return lean_io_result_mk_ok(lean_alloc_external(get_raw_region_class(), reg));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_region_free(b_lean_obj_arg reg_obj) {
+    raw_region_unmap(unbox_region(reg_obj));
+    return lean_box(0);
+}
+
+LEAN_EXPORT uint64_t lean_uring_region_slot_addr(b_lean_obj_arg reg_obj, uint32_t slot_idx) {
+    raw_region_t *reg = unbox_region(reg_obj);
+    if (reg->freed || slot_idx >= reg->slot_count) return 0;
+    return (uint64_t)(uintptr_t)(reg->base + (size_t)slot_idx * (size_t)reg->slot_size);
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_region_write_bytes(
+    b_lean_obj_arg reg_obj,
+    uint32_t slot_idx,
+    uint32_t offset,
+    b_lean_obj_arg byte_arr
+) {
+    raw_region_t *reg = unbox_region(reg_obj);
+    size_t len = lean_sarray_size(byte_arr);
+    if (reg->freed || slot_idx >= reg->slot_count ||
+        (size_t)offset + len > (size_t)reg->slot_size) {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, lean_box(0)));
+    }
+    uint8_t *dst = reg->base + (size_t)slot_idx * (size_t)reg->slot_size + (size_t)offset;
+    const uint8_t *src = lean_sarray_cptr(byte_arr);
+    if (len > 0) memcpy(dst, src, len);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_region_read_bytes(
+    b_lean_obj_arg reg_obj,
+    uint32_t slot_idx,
+    uint32_t offset,
+    uint32_t len
+) {
+    raw_region_t *reg = unbox_region(reg_obj);
+    if (reg->freed || slot_idx >= reg->slot_count ||
+        (size_t)offset + (size_t)len > (size_t)reg->slot_size) {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, lean_box(0)));
+    }
+    lean_obj_res arr = lean_alloc_sarray(1, (size_t)len, (size_t)len);
+    uint8_t *dst = lean_sarray_cptr(arr);
+    const uint8_t *src = reg->base + (size_t)slot_idx * (size_t)reg->slot_size + (size_t)offset;
+    if (len > 0) memcpy(dst, src, (size_t)len);
+    return lean_io_result_mk_ok(arr);
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_register_buffers(
+    b_lean_obj_arg ring_obj,
+    b_lean_obj_arg reg_obj
+) {
+    raw_ring_t *r = unbox_ring(ring_obj);
+    raw_region_t *reg = unbox_region(reg_obj);
+    if (r->closed || reg->freed) {
+        return lean_io_result_mk_error(lean_decode_io_error(EBADF, lean_box(0)));
+    }
+    struct iovec *iovs = (struct iovec *)calloc(reg->slot_count, sizeof(struct iovec));
+    if (!iovs) {
+        return lean_io_result_mk_error(lean_decode_io_error(ENOMEM, lean_box(0)));
+    }
+    for (uint32_t i = 0; i < reg->slot_count; i++) {
+        iovs[i].iov_base = reg->base + (size_t)i * (size_t)reg->slot_size;
+        iovs[i].iov_len = (size_t)reg->slot_size;
+    }
+    int ret = sys_io_uring_register(r->ring_fd, IORING_REGISTER_BUFFERS, iovs, reg->slot_count);
+    int err = errno;
+    free(iovs);
+    if (ret < 0) {
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg ring_obj) {
+    raw_ring_t *r = unbox_ring(ring_obj);
+    if (r->closed) {
+        return lean_io_result_mk_error(lean_decode_io_error(EBADF, lean_box(0)));
+    }
+    int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
+    if (ret < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* =========================================================================
+ * 3. Minimal POSIX fd / pipe / loopback TCP helpers for M1-M3
+ * ========================================================================= */
+
+/* Portable open flag bits defined in Uring/FFI.lean:
+ *   bit 0: O_WRONLY, bit 1: O_RDWR, bit 2: O_CREAT, bit 3: O_TRUNC, bit 4: O_DIRECT
+ *   (bits 0..1 == 0 => O_RDONLY)
+ */
+LEAN_EXPORT lean_obj_res lean_uring_open_file(
+    b_lean_obj_arg path_obj,
+    uint32_t portable_flags,
+    uint32_t mode
+) {
+    const char *path = lean_string_cstr(path_obj);
+    int flags = O_CLOEXEC;
+    uint32_t acc = portable_flags & 3U;
+    if (acc == 0) flags |= O_RDONLY;
+    else if (acc == 1) flags |= O_WRONLY;
+    else flags |= O_RDWR;
+    if (portable_flags & (1U << 2)) flags |= O_CREAT;
+    if (portable_flags & (1U << 3)) flags |= O_TRUNC;
+    if (portable_flags & (1U << 4)) flags |= O_DIRECT;
+
+    int fd = open(path, flags, (mode_t)mode);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, path_obj));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_file_size(uint32_t fd_bits) {
+    struct stat st;
+    if (fstat((int32_t)fd_bits, &st) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box_uint64((uint64_t)st.st_size));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd_bits, uint64_t size) {
+    if (ftruncate((int32_t)fd_bits, (off_t)size) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_close_fd(uint32_t fd_bits) {
+    if (close((int32_t)fd_bits) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Returns (read_fd_bits, write_fd_bits) packed into UInt64: (read_fd << 32) | write_fd */
+LEAN_EXPORT lean_obj_res lean_uring_pipe(uint32_t unused) {
+    (void)unused;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    uint64_t packed = (((uint64_t)(uint32_t)fds[0]) << 32) | ((uint64_t)(uint32_t)fds[1]);
+    return lean_io_result_mk_ok(lean_box_uint64(packed));
+}
+
+/* Returns (listen_fd_bits << 32) | bound_port */
+LEAN_EXPORT lean_obj_res lean_uring_tcp_listen(uint16_t port, uint32_t backlog) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    if (listen(fd, (int)backlog) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    uint16_t bound_port = ntohs(addr.sin_port);
+    uint64_t packed = (((uint64_t)(uint32_t)fd) << 32) | (uint64_t)bound_port;
+    return lean_io_result_mk_ok(lean_box_uint64(packed));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    int opt = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+#else /* Non-Linux stub (allows Lean library & proofs to compile on macOS) */
+
+static lean_obj_res linux_only_err(void) {
     return lean_io_result_mk_error(
         lean_mk_io_user_error(lean_mk_string("io_uring is only supported on Linux")));
 }
+
+LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t a, uint32_t b) { (void)a; (void)b; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_close(b_lean_obj_arg r) { (void)r; return lean_box(0); }
 LEAN_EXPORT uint32_t lean_uring_sq_entries(b_lean_obj_arg r) { (void)r; return 0; }
 LEAN_EXPORT uint32_t lean_uring_cq_entries(b_lean_obj_arg r) { (void)r; return 0; }
@@ -395,9 +666,27 @@ LEAN_EXPORT uint64_t lean_uring_cqe_user_data(b_lean_obj_arg r, uint32_t s) { (v
 LEAN_EXPORT uint32_t lean_uring_cqe_res_bits(b_lean_obj_arg r, uint32_t s) { (void)r; (void)s; return 0; }
 LEAN_EXPORT uint32_t lean_uring_cqe_flags(b_lean_obj_arg r, uint32_t s) { (void)r; (void)s; return 0; }
 LEAN_EXPORT lean_obj_res lean_uring_enter(b_lean_obj_arg r, uint32_t a, uint32_t b, uint32_t c) {
-    (void)r; (void)a; (void)b; (void)c;
-    return lean_io_result_mk_error(
-        lean_mk_io_user_error(lean_mk_string("io_uring is only supported on Linux")));
+    (void)r; (void)a; (void)b; (void)c; return linux_only_err();
 }
+LEAN_EXPORT lean_obj_res lean_uring_region_alloc(uint32_t a, uint32_t b) { (void)a; (void)b; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_region_free(b_lean_obj_arg r) { (void)r; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_uring_region_slot_addr(b_lean_obj_arg r, uint32_t s) { (void)r; (void)s; return 0; }
+LEAN_EXPORT lean_obj_res lean_uring_region_write_bytes(b_lean_obj_arg r, uint32_t s, uint32_t o, b_lean_obj_arg d) {
+    (void)r; (void)s; (void)o; (void)d; return linux_only_err();
+}
+LEAN_EXPORT lean_obj_res lean_uring_region_read_bytes(b_lean_obj_arg r, uint32_t s, uint32_t o, uint32_t l) {
+    (void)r; (void)s; (void)o; (void)l; return linux_only_err();
+}
+LEAN_EXPORT lean_obj_res lean_uring_register_buffers(b_lean_obj_arg r, b_lean_obj_arg reg) {
+    (void)r; (void)reg; return linux_only_err();
+}
+LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg r) { (void)r; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_open_file(b_lean_obj_arg p, uint32_t f, uint32_t m) { (void)p; (void)f; (void)m; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_file_size(uint32_t fd) { (void)fd; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd, uint64_t sz) { (void)fd; (void)sz; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_close_fd(uint32_t fd) { (void)fd; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_pipe(uint32_t u) { (void)u; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_tcp_listen(uint16_t p, uint32_t b) { (void)p; (void)b; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t p) { (void)p; return linux_only_err(); }
 
 #endif
