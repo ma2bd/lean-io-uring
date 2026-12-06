@@ -33,14 +33,14 @@ This chapter tracks progress across the project's five milestones.
   `read`, `write`, `readFixed`, `writeFixed`, `accept`, `recv`, `send`, `close`, and
   `asyncCancel`.
 
-# Upcoming milestones
-
 : *M2 — Runtime and Eio-inspired High-Level API*
 
-  Single-domain cooperative fiber reactor (`Uring.Loop`), structured concurrency and deterministic
-  drain scopes (`Switch`), capability-typed handles (`File`, `Socket`, `Listener`), `Flow.Source`
-  / `Flow.Sink` / pipelined zero-copy `Flow.copy`, and an adapter into Lean 4's
-  `Std.Internal.IO.Async` (`IO.Promise`).
+  Single-domain cooperative fiber reactor (`Reactor` / `UringM`), structured concurrency and
+  deterministic drain scopes (`Switch`), capability-typed handles (`File`, `Socket`, `Listener`),
+  `Flow.Source` / `Flow.Sink` / zero-copy `Flow.copy` / pipelined `Flow.copyFileParallel`, and
+  the `AsyncRing` (`IO.Promise` / `Task` + `eventfd`) bridge.
+
+# Upcoming milestones
 
 : *M3 — Demos and Benchmarks*
 

@@ -425,8 +425,156 @@ def testLinuxAsyncCancel : IO Unit := do
   ring.close
   IO.println "[PASS] M1.5 Linux pipe IORING_OP_ASYNC_CANCEL + buffer ownership drain (-ECANCELED verified)"
 
+/-- M2.1: Eio-style `Flow.copy` (FileSource → FileSink) with zero-copy fixed buffers. -/
+def testM2FlowCopyFile : IO Unit := do
+  let srcPath := "/tmp/lean_uring_m2_src.bin"
+  let dstPath := "/tmp/lean_uring_m2_dst.bin"
+  let totalBytes : Nat := 131072 -- 128 KiB (8 × 16 KiB chunks)
+  let mut payload := ByteArray.emptyWithCapacity totalBytes
+  for i in [:totalBytes] do
+    payload := payload.push (UInt8.ofNat ((i * 31 + 17) % 251))
+
+  let copied ← Reactor.run (entries := 32) (bufSlots := 8) (bufSize := 16384) do
+    Switch.run fun sw => do
+      let fSrcW ← File.openWrite sw srcPath
+      fSrcW.writeAt payload 0
+      fSrcW.close
+
+      let fSrc ← File.openRead sw srcPath
+      let fDst ← File.openWrite sw dstPath
+      let src ← Flow.FileSource.ofFile fSrc
+      let dst ← Flow.FileSink.ofFile fDst
+      Flow.copy src dst
+
+  if copied.toNat != totalBytes then
+    throw (IO.userError s!"M2.1 Flow.copy transferred {copied} bytes, expected {totalBytes}")
+  let readBack ← IO.FS.readBinFile dstPath
+  if readBack != payload then
+    throw (IO.userError "M2.1 Flow.copy content mismatch!")
+  IO.println s!"[PASS] M2.1 Eio-style Flow.copy FileSource → FileSink ({copied} bytes verified)"
+
+/-- M2.2: Pipelined parallel `Flow.copyFileParallel` (1 MiB, depth=8 concurrent fibers). -/
+def testM2ParallelFileCopy : IO Unit := do
+  let srcPath := "/tmp/lean_uring_m2_par_src.bin"
+  let dstPath := "/tmp/lean_uring_m2_par_dst.bin"
+  let totalBytes : Nat := 1048576 -- 1 MiB
+  let mut payload := ByteArray.emptyWithCapacity totalBytes
+  for i in [:totalBytes] do
+    payload := payload.push (UInt8.ofNat ((i * 13 + 7) % 253))
+  IO.FS.writeBinFile srcPath payload
+
+  let copied ← Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 65536) do
+    Switch.run fun sw => do
+      let fSrc ← File.openRead sw srcPath
+      let fDst ← File.openWrite sw dstPath
+      Flow.copyFileParallel fSrc fDst (depth := 8)
+
+  if copied.toNat != totalBytes then
+    throw (IO.userError s!"M2.2 copyFileParallel returned {copied}, expected {totalBytes}")
+  let readBack ← IO.FS.readBinFile dstPath
+  if readBack != payload then
+    throw (IO.userError "M2.2 copyFileParallel content mismatch!")
+  IO.println s!"[PASS] M2.2 Pipelined Flow.copyFileParallel (1 MiB, depth=8 concurrent fibers verified)"
+
+/-- M2.3: Structured concurrency TCP echo server (4 concurrent clients + `Switch.fork`). -/
+def testM2ConcurrentTcpEcho : IO Unit := do
+  let numClients : Nat := 4
+  let echoedCount ← Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 4096) do
+    Switch.run fun sw => do
+      let listener ← Listener.bindLoopback sw 0 32
+      let doneCountRef ← IO.mkRef (0 : Nat)
+
+      -- Fork server accept loop handling `numClients` connections concurrently
+      sw.fork do
+        Switch.run fun srvSw => do
+          for _ in [:numClients] do
+            let conn ← listener.accept srvSw
+            srvSw.fork do
+              -- Echo one message back using zero-copy recv/send
+              let req ← conn.recv 1024
+              if req.size > 0 then
+                conn.sendAll req
+              conn.close
+
+      -- Fork `numClients` concurrent client fibers
+      for i in [:numClients] do
+        sw.fork do
+          Switch.run fun cliSw => do
+            let sock ← Socket.connectLoopback cliSw listener.port
+            let msg := s!"hello-from-concurrent-fiber-{i}".toUTF8
+            sock.sendAll msg
+            let reply ← sock.recv 1024
+            if reply != msg then
+              throw (IO.userError s!"M2.3 client {i} echo mismatch")
+            doneCountRef.modify (· + 1)
+
+      -- Yield once to let forks run; Switch.run waits for all children automatically
+      UringM.yield
+      return doneCountRef
+  let n ← echoedCount.get
+  if n != numClients then
+    throw (IO.userError s!"M2.3 expected {numClients} echoes, got {n}")
+  IO.println s!"[PASS] M2.3 Structured concurrency TCP echo ({n} concurrent clients via Switch.fork)"
+
+/-- M2.4: `Switch` automatic cancellation & drain when a sibling fiber throws an error. -/
+def testM2SwitchCancelOnError : IO Unit := do
+  let (rfd, wfd) ← Posix.pipe
+  let cleanupRanRef ← IO.mkRef false
+  let childDrainedRef ← IO.mkRef false
+
+  let caught ← Reactor.run (entries := 32) (bufSlots := 4) (bufSize := 1024) do
+    try
+      Switch.run fun sw => do
+        sw.onRelease (do
+          let _ ← UringM.submitOp (.close rfd)
+          let _ ← UringM.submitOp (.close wfd)
+          cleanupRanRef.set true)
+
+        -- Fork a fiber blocked indefinitely on reading from the empty pipe
+        sw.fork do
+          UringM.withSlot fun slot => do
+            let r ← UringM.getReactor
+            let addr ← r.slotAddr slot
+            let cqe ← sw.submitOp (.read rfd addr 64 0) (some slot)
+            if cqe.errno? == some Errno.ecanceled then
+              childDrainedRef.set true
+
+        -- Yield so the blocked pipe read is submitted to the kernel, then fail!
+        UringM.yield
+        throw (IO.userError "intentional sibling failure")
+      return false
+    catch e =>
+      return toString e == "intentional sibling failure"
+
+  let cleanupRan ← cleanupRanRef.get
+  let childDrained ← childDrainedRef.get
+  if !caught || !cleanupRan || !childDrained then
+    throw (IO.userError s!"M2.4 failed (caught={caught}, cleanup={cleanupRan}, childDrained={childDrained})")
+  IO.println "[PASS] M2.4 Switch cancellation & drain on sibling error (-ECANCELED + LIFO cleanup)"
+
+/-- M2.5: `AsyncRing` multi-threaded `IO.Promise` / `Task` bridge (50 concurrent worker Tasks). -/
+def testM2AsyncRingBridge : IO Unit := do
+  let ar ← AsyncRing.start 64
+  try
+    let mut tasks : Array (Task (Except IO.Error RawCqe)) := #[]
+    for _ in [:50] do
+      let t ← ar.submitTask .nop
+      tasks := tasks.push t
+    let mut okCount : Nat := 0
+    for t in tasks do
+      match t.get with
+      | .error e => throw (IO.userError s!"M2.5 task error: {e}")
+      | .ok cqe =>
+        if !cqe.isOk then throw (IO.userError s!"M2.5 NOP CQE failed: {cqe.res}")
+        okCount := okCount + 1
+    if okCount != 50 then
+      throw (IO.userError s!"M2.5 expected 50 completions, got {okCount}")
+    IO.println s!"[PASS] M2.5 AsyncRing IO.Promise/Task + eventfd bridge ({okCount} concurrent tasks)"
+  finally
+    ar.shutdown
+
 def main : IO UInt32 := do
-  IO.println "=== M0 + M1: lean-io-uring test suite ==="
+  IO.println "=== M0 + M1 + M2: lean-io-uring test suite ==="
 
   -- M0 checks
   let g4 : RingGeom := ⟨2, by decide, by decide⟩
@@ -457,5 +605,12 @@ def main : IO UInt32 := do
   testLinuxTcpSockets
   testLinuxAsyncCancel
 
-  IO.println "=== All M0 + M1 checks passed ==="
+  -- M2 checks
+  testM2FlowCopyFile
+  testM2ParallelFileCopy
+  testM2ConcurrentTcpEcho
+  testM2SwitchCancelOnError
+  testM2AsyncRingBridge
+
+  IO.println "=== All M0 + M1 + M2 checks passed ==="
   return 0

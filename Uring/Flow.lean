@@ -1,0 +1,343 @@
+/-
+  Uring/Flow.lean
+
+  Eio-inspired capability handles (`File`, `Socket`, `Listener`) and high-level
+  streaming abstractions (`Flow.Source`, `Flow.Sink`, pipelined zero-copy `Flow.copy`)
+  that completely hide SQ/CQ indices, SQEs, CQEs, and buffer lifetimes behind typed APIs.
+-/
+import Uring.Runtime
+
+namespace Uring
+
+/-! ### Capability-Typed Resource Handles (No Raw FDs Exposed) -/
+
+/-- Capability handle to an open file managed by a `Switch`. -/
+structure File where
+  private mk ::
+  private fd     : Int32
+  private closed : IO.Ref Bool
+  private sw     : Switch
+
+namespace File
+
+private def attach (sw : Switch) (fd : Int32) : UringM File := do
+  let closedRef ← IO.mkRef false
+  let f : File := ⟨fd, closedRef, sw⟩
+  sw.onRelease (do
+    let already ← closedRef.modifyGet fun c => (c, true)
+    if !already then
+      let _ ← UringM.submitOp (.close fd)
+      pure ())
+  return f
+
+/-- Open a file for reading and attach its lifecycle to `sw`. -/
+def openRead (sw : Switch) (path : String) (direct : Bool := false) : UringM File := do
+  let flags := if direct then Posix.OpenFlags.rdonly ||| Posix.OpenFlags.direct else Posix.OpenFlags.rdonly
+  let fd ← Posix.openFile path flags
+  attach sw fd
+
+/-- Open (creating/truncating) a file for writing and attach its lifecycle to `sw`. -/
+def openWrite (sw : Switch) (path : String) (direct : Bool := false) : UringM File := do
+  let base := Posix.OpenFlags.wronly ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc
+  let flags := if direct then base ||| Posix.OpenFlags.direct else base
+  let fd ← Posix.openFile path flags
+  attach sw fd
+
+/-- Open (creating/truncating) a file for reading and writing and attach to `sw`. -/
+def openReadWrite (sw : Switch) (path : String) : UringM File := do
+  let flags := Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc
+  let fd ← Posix.openFile path flags
+  attach sw fd
+
+/-- Query the file's current byte length via `fstat`. -/
+def size (f : File) : UringM UInt64 := Posix.fileSize f.fd
+
+/-- Resize the file via `ftruncate` (useful for pre-allocating destination files in `urcp`). -/
+def truncate (f : File) (sz : UInt64) : UringM Unit := Posix.ftruncate f.fd sz
+
+/-- Explicitly close the file asynchronously via `IORING_OP_CLOSE` (idempotent). -/
+def close (f : File) : UringM Unit := do
+  let already ← f.closed.modifyGet fun c => (c, true)
+  if !already then
+    let _ ← f.sw.submitChecked (.close f.fd)
+    pure ()
+
+/-- Zero-copy fixed-buffer positional read (`IORING_OP_READ_FIXED`) into a registered `SlotId`. -/
+def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
+  let r ← UringM.getReactor
+  let addr ← r.slotAddr slot
+  let res ← f.sw.submitChecked (.readFixed f.fd slot.toBufIndex addr len offset) (some slot)
+  return res.toNatClampNeg
+
+/-- Zero-copy fixed-buffer positional write (`IORING_OP_WRITE_FIXED`) from a registered `SlotId`. -/
+def writeFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
+  let r ← UringM.getReactor
+  let addr ← r.slotAddr slot
+  let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufIndex addr len offset) (some slot)
+  return res.toNatClampNeg
+
+/-- Write the complete `[0, len)` slice of a registered `SlotId` at `offset`, handling short writes. -/
+partial def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Unit := do
+  let r ← UringM.getReactor
+  let baseAddr ← r.slotAddr slot
+  let mut written : UInt32 := 0
+  while written < len do
+    let rem := len - written
+    let addr := baseAddr + written.toUInt64
+    let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufIndex addr rem (offset + written.toUInt64)) (some slot)
+    let n := res.toNatClampNeg.toUInt32
+    if n == 0 then
+      throw (IO.userError "File.writeFixedAllAt: unexpected 0-byte write")
+    written := written + n
+
+/-- High-level positional read returning an exclusive Lean `ByteArray`. -/
+def readAt (f : File) (len : UInt32) (offset : UInt64) : UringM ByteArray :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    let cap ← r.slotSize
+    let req := min len cap
+    let n ← f.readFixedAt slot req offset
+    r.readSlotBytes slot (UInt32.ofNat n)
+
+/-- High-level positional write from a Lean `ByteArray` (handles chunking if larger than slot size). -/
+def writeAt (f : File) (data : ByteArray) (offset : UInt64) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    let cap := (← r.slotSize).toNat
+    let mut done : Nat := 0
+    while done < data.size do
+      let chunkLen := min cap (data.size - done)
+      let chunk := data.extract done (done + chunkLen)
+      r.writeSlotBytes slot chunk
+      f.writeFixedAllAt slot (UInt32.ofNat chunkLen) (offset + UInt64.ofNat done)
+      done := done + chunkLen
+
+end File
+
+/-- Capability handle to an active connected TCP socket managed by a `Switch`. -/
+structure Socket where
+  private mk ::
+  private fd     : Int32
+  private closed : IO.Ref Bool
+  private sw     : Switch
+
+namespace Socket
+
+def attach (sw : Switch) (fd : Int32) : UringM Socket := do
+  let closedRef ← IO.mkRef false
+  let sock : Socket := ⟨fd, closedRef, sw⟩
+  sw.onRelease (do
+    let already ← closedRef.modifyGet fun c => (c, true)
+    if !already then
+      let _ ← UringM.submitOp (.close fd)
+      pure ())
+  return sock
+
+/-- Connect a TCP client socket to `127.0.0.1:port` and attach to `sw`. -/
+def connectLoopback (sw : Switch) (port : UInt16) : UringM Socket := do
+  let fd ← Posix.tcpConnectLoopback port
+  attach sw fd
+
+/-- Explicitly close the socket asynchronously via `IORING_OP_CLOSE` (idempotent). -/
+def close (s : Socket) : UringM Unit := do
+  let already ← s.closed.modifyGet fun c => (c, true)
+  if !already then
+    let _ ← s.sw.submitChecked (.close s.fd)
+    pure ()
+
+/-- Zero-copy `IORING_OP_RECV` into a pinned `SlotId` (returns `0` on peer EOF). -/
+def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
+  let r ← UringM.getReactor
+  let addr ← r.slotAddr slot
+  let res ← s.sw.submitChecked (.recv s.fd addr maxLen) (some slot)
+  return res.toNatClampNeg
+
+/-- Zero-copy `IORING_OP_SEND` of `[0, len)` from a pinned `SlotId`, handling short writes. -/
+def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit := do
+  let r ← UringM.getReactor
+  let baseAddr ← r.slotAddr slot
+  let mut sent : UInt32 := 0
+  while sent < len do
+    let rem := len - sent
+    let res ← s.sw.submitChecked (.send s.fd (baseAddr + sent.toUInt64) rem) (some slot)
+    let n := res.toNatClampNeg.toUInt32
+    if n == 0 then
+      throw (IO.userError "Socket.sendSlotAll: peer closed connection mid-write")
+    sent := sent + n
+
+/-- High-level `recv` returning a `ByteArray` (empty `ByteArray` on EOF). -/
+def recv (s : Socket) (maxLen : UInt32 := 4096) : UringM ByteArray :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    let cap ← r.slotSize
+    let n ← s.recvSlot slot (min maxLen cap)
+    if n == 0 then return ByteArray.empty
+    r.readSlotBytes slot (UInt32.ofNat n)
+
+/-- High-level `sendAll` transmitting an entire `ByteArray`. -/
+def sendAll (s : Socket) (data : ByteArray) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    let cap := (← r.slotSize).toNat
+    let mut done : Nat := 0
+    while done < data.size do
+      let chunkLen := min cap (data.size - done)
+      r.writeSlotBytes slot (data.extract done (done + chunkLen))
+      s.sendSlotAll slot (UInt32.ofNat chunkLen)
+      done := done + chunkLen
+
+end Socket
+
+/-- Capability handle to a listening TCP socket managed by a `Switch`. -/
+structure Listener where
+  private mk ::
+  private fd     : Int32
+  port           : UInt16
+  private closed : IO.Ref Bool
+  private sw     : Switch
+
+namespace Listener
+
+/-- Bind a listening TCP socket on `127.0.0.1:port` (`port = 0` chooses an ephemeral port). -/
+def bindLoopback (sw : Switch) (port : UInt16 := 0) (backlog : UInt32 := 128) : UringM Listener := do
+  let (fd, boundPort) ← Posix.tcpListen port backlog
+  let closedRef ← IO.mkRef false
+  let l : Listener := ⟨fd, boundPort, closedRef, sw⟩
+  sw.onRelease (do
+    let already ← closedRef.modifyGet fun c => (c, true)
+    if !already then
+      let _ ← UringM.submitOp (.close fd)
+      pure ())
+  return l
+
+/-- Accept a new client connection via `IORING_OP_ACCEPT` and attach it to `clientSw`. -/
+def accept (l : Listener) (clientSw : Switch) : UringM Socket := do
+  let clientFd ← l.sw.submitChecked (.accept l.fd)
+  Socket.attach clientSw clientFd
+
+/-- Explicitly close the listener asynchronously via `IORING_OP_CLOSE` (idempotent). -/
+def close (l : Listener) : UringM Unit := do
+  let already ← l.closed.modifyGet fun c => (c, true)
+  if !already then
+    let _ ← l.sw.submitChecked (.close l.fd)
+    pure ()
+
+end Listener
+
+/-! ### Eio-Inspired Streaming Abstractions (`Flow.Source`, `Flow.Sink`, `Flow.copy`) -/
+
+namespace Flow
+
+/-- High-level streaming byte source reading directly into a registered `SlotId` (zero-copy). -/
+class Source (σ : Type) where
+  /-- Read up to `maxLen` bytes into `slot`. Returns `0` on EOF. -/
+  readIntoSlot : σ → SlotId → UInt32 → UringM Nat
+
+/-- High-level streaming byte sink writing directly from a registered `SlotId` (zero-copy). -/
+class Sink (τ : Type) where
+  /-- Write all `len` bytes from `slot` (handling short writes internally). -/
+  writeFromSlot : τ → SlotId → UInt32 → UringM Unit
+
+/-- Sequential cursor adapter making a positional `File` a `Flow.Source`. -/
+structure FileSource where
+  file   : File
+  offset : IO.Ref UInt64
+
+def FileSource.ofFile (f : File) (startOffset : UInt64 := 0) : UringM FileSource := do
+  return { file := f, offset := ← IO.mkRef startOffset }
+
+instance : Source FileSource where
+  readIntoSlot fs slot maxLen := do
+    let off ← fs.offset.get
+    let n ← fs.file.readFixedAt slot maxLen off
+    fs.offset.set (off + UInt64.ofNat n)
+    return n
+
+/-- Sequential cursor adapter making a positional `File` a `Flow.Sink`. -/
+structure FileSink where
+  file   : File
+  offset : IO.Ref UInt64
+
+def FileSink.ofFile (f : File) (startOffset : UInt64 := 0) : UringM FileSink := do
+  return { file := f, offset := ← IO.mkRef startOffset }
+
+instance : Sink FileSink where
+  writeFromSlot fs slot len := do
+    let off ← fs.offset.get
+    fs.file.writeFixedAllAt slot len off
+    fs.offset.set (off + len.toUInt64)
+
+instance : Source Socket where
+  readIntoSlot sock slot maxLen := sock.recvSlot slot maxLen
+
+instance : Sink Socket where
+  writeFromSlot sock slot len := sock.sendSlotAll slot len
+
+/--
+  Eio-style `Flow.copy`: streams bytes from any `Source σ` to any `Sink τ` directly
+  through a registered `RegionPool` slot with **zero copies into Lean's heap**.
+  Returns total bytes transferred.
+-/
+def copy [Source σ] [Sink τ] (src : σ) (dst : τ) : UringM UInt64 :=
+  UringM.withSlot fun slot => do
+    let cap ← UringM.bufSlotSize
+    let mut total : UInt64 := 0
+    let mut eof := false
+    while !eof do
+      let n ← Source.readIntoSlot src slot cap
+      if n == 0 then
+        eof := true
+      else
+        Sink.writeFromSlot dst slot (UInt32.ofNat n)
+        total := total + UInt64.ofNat n
+    return total
+
+/--
+  Pipelined parallel `File` → `File` zero-copy transfer (`urcp` core):
+  Forks `depth` concurrent fibers under a `Switch`, each holding its own registered
+  fixed-buffer slot and claiming sequential chunks via a shared offset cursor so
+  up to `depth` `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` operations execute
+  in parallel in batched `io_uring_enter` calls.
+-/
+def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
+  let totalSize ← src.size
+  dst.truncate totalSize
+  if totalSize == 0 then return 0
+  let chunkSize := (← UringM.bufSlotSize).toUInt64
+  let nextOffsetRef ← IO.mkRef (0 : UInt64)
+  let workers := max 1 depth
+  Switch.run fun sw => do
+    for _ in [:workers] do
+      sw.fork do
+        UringM.withSlot fun slot => do
+          let mut active := true
+          while active do
+            let off ← nextOffsetRef.modifyGet fun cur =>
+              if cur < totalSize then
+                let nxt := min totalSize (cur + chunkSize)
+                (some (cur, nxt - cur), nxt)
+              else
+                (none, cur)
+            match off with
+            | none => active := false
+            | some (pos, want64) =>
+              let want := want64.toUInt32
+              -- Handle potential short reads within the chunk
+              let mut got : UInt32 := 0
+              let r ← UringM.getReactor
+              let baseAddr ← r.slotAddr slot
+              while got < want do
+                let rem := want - got
+                let res ← sw.submitChecked
+                  (.readFixed src.fd slot.toBufIndex (baseAddr + got.toUInt64) rem (pos + got.toUInt64))
+                  (some slot)
+                let n := res.toNatClampNeg.toUInt32
+                if n == 0 then
+                  throw (IO.userError s!"copyFileParallel: unexpected EOF at offset {pos + got.toUInt64}")
+                got := got + n
+              dst.writeFixedAllAt slot want pos
+  return totalSize
+
+end Flow
+
+end Uring

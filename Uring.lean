@@ -4,6 +4,9 @@ import Uring.Sim
 import Uring.FFI
 import Uring.Region
 import Uring.Core
+import Uring.Runtime
+import Uring.Flow
+import Uring.Async
 import Uring.Spec.Abstract
 import Uring.Spec.Modular
 import Uring.Spec.RAView

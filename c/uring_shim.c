@@ -29,6 +29,7 @@
 #include <linux/io_uring.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -636,6 +637,27 @@ LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t port) {
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
 }
 
+/* eventfd helpers for waking a dedicated io_uring reactor thread from Lean worker threads */
+LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t unused) {
+    (void)unused;
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd_bits) {
+    uint64_t one = 1;
+    ssize_t ret = write((int32_t)fd_bits, &one, sizeof(one));
+    if (ret < 0 && errno != EAGAIN) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
 #else /* Non-Linux stub (allows Lean library & proofs to compile on macOS) */
 
 static lean_obj_res linux_only_err(void) {
@@ -688,5 +710,7 @@ LEAN_EXPORT lean_obj_res lean_uring_close_fd(uint32_t fd) { (void)fd; return lin
 LEAN_EXPORT lean_obj_res lean_uring_pipe(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_tcp_listen(uint16_t p, uint32_t b) { (void)p; (void)b; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t p) { (void)p; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t u) { (void)u; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd) { (void)fd; return linux_only_err(); }
 
 #endif

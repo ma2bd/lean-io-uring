@@ -3,6 +3,7 @@ import VersoManual
 import Doc.ABI
 import Doc.RingMem
 import Doc.Core
+import Doc.Runtime
 import Doc.Spec
 import Doc.Proofs
 import Doc.Roadmap
@@ -69,6 +70,8 @@ Three invariants hold of every milestone commit:
 {include 0 Doc.RingMem}
 
 {include 0 Doc.Core}
+
+{include 0 Doc.Runtime}
 
 {include 0 Doc.Spec}
 

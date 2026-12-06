@@ -177,6 +177,19 @@ private opaque tcpConnectRaw (port : UInt16) : IO UInt32
 def tcpConnectLoopback (port : UInt16) : IO Int32 := do
   return (← tcpConnectRaw port).toInt32
 
+@[extern "lean_uring_eventfd_create"]
+private opaque eventfdCreateRaw (unused : UInt32) : IO UInt32
+
+/-- Create a non-blocking Linux `eventfd` for waking a sleeping `io_uring` reactor thread. -/
+def eventfdCreate : IO Int32 := do
+  return (← eventfdCreateRaw 0).toInt32
+
+@[extern "lean_uring_eventfd_signal"]
+private opaque eventfdSignalRaw (fdBits : UInt32) : IO Unit
+
+/-- Signal an `eventfd` by writing `1 : UInt64`. -/
+def eventfdSignal (fd : Int32) : IO Unit := eventfdSignalRaw fd.toUInt32
+
 end Posix
 
 /-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeom`. -/
@@ -213,6 +226,9 @@ def close (r : LinuxRing) : BaseIO Unit :=
 end LinuxRing
 
 abbrev LinuxM := ReaderT LinuxRing IO
+
+/-- Execute a `LinuxM` ring action against a concrete `LinuxRing` inside `IO`. -/
+def LinuxM.exec (ring : LinuxRing) (act : LinuxM α) : IO α := act.run ring
 
 instance : RingMem LinuxM where
   sqGeom := return (← read).sqGeom
