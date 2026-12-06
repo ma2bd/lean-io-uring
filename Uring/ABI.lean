@@ -88,7 +88,7 @@ inductive Opcode where
   | write
   | send
   | recv
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, DecidableEq
 
 def Opcode.toUInt8 : Opcode → UInt8
   | .nop         => 0
@@ -140,7 +140,7 @@ structure RawSqe where
   opFlags  : UInt32 := 0
   userData : UInt64 := 0
   bufIndex : UInt16 := 0
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace RawSqe
 def nop (userData : UInt64) : RawSqe :=
@@ -152,7 +152,7 @@ structure RawCqe where
   userData : UInt64 := 0
   res      : Int32  := 0
   flags    : UInt32 := 0
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace RawCqe
 def isOk (cqe : RawCqe) : Bool := cqe.res ≥ 0
