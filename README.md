@@ -74,3 +74,37 @@ Then open <http://127.0.0.1:8000/>.
 | `Audit.lean` | Axiom checker across all `Uring.*` and `Uring.Spec.*` declarations |
 | `doc/` | Sibling Verso manual package (`weak.warningAsError = true`, `allowMissing = false`) |
 | `.github/workflows/ci.yml` | GitHub Actions CI (`abi_check`, Lean build, Linux `io_uring` tests, `Audit.lean`, Verso manual + GitHub Pages deploy) |
+
+## Comparison with Anil Madhavapeddy's Proposal
+
+This repository implements all five deliverables described in Anil Madhavapeddy's proposal,
+[*An io_uring IO implementation for Lean*](https://anil.recoil.org/ideas/lean-io-uring-backend)
+(ring/ABI model, concurrent weak-memory semantics, Lean runtime + Eio-style API, `urcp` /
+`http_echo` demos and benchmarks, and the stretch goal of mechanized Lean 4 proofs), with a few
+intentional architectural deviations:
+
+| Area | Original Proposal | This Implementation | Rationale |
+|---|---|---|---|
+| **Ring logic boundary** | Wire `io_uring` via FFI (potentially wrapping `liburing`) | Zero `liburing` dependency. `c/uring_shim.c` exposes only raw syscalls, `mmap`, and C11 acquire/release atomics; the entire SPSC ring state machine lives in Lean over `RingMem` (`Uring/RingMem.lean`). | Runs the *exact same executable Lean code* on real Linux rings, on an adversarial pure simulator (`Uring/Sim.lean`), and in the executable refinement proofs (`Uring/Spec/ExecBridge.lean`), eliminating any C-to-Lean protocol gap. |
+| **Verification stack** | Suggested exploring NUS's Veil (SMT-backed invariant checking) | **100% pure Lean 4** (zero Veil, zero Mathlib, zero external SMT solvers), checked by `Audit.lean` so `Uring.Spec.*` depends only on `[propext, Classical.choice, Quot.sound]`. | Zero external solver TCB, fast compilation, and direct integration between weak-memory LTS proofs (`T1–T4`), bit-level `user_data` packing (`T5e–T5f`), and executable `RingState` / `CoreEngine` refinement. |
+| **Scope beyond the post** | Core 6 opcodes (`read`, `write`, `accept`, `recv`, `send`, `close`) + `T1–T4` | Added `IORING_OP_OPENAT`, `IORING_REGISTER_FILES`, `IORING_OP_TIMEOUT`, `IOSQE_IO_LINK` + `IORING_OP_LINK_TIMEOUT`, `IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE`, `IORING_REGISTER_PBUF_RING` + `IOSQE_BUFFER_SELECT`, `IORING_SETUP_SQPOLL`, multi-core `SO_REUSEPORT`, proofs **T5–T9**, a strict zero-warning Verso manual (`doc/`), and GitHub Actions CI. | Covers real-world post-POSIX metadata, cancellation drain, multishot 1-to-many streams, and linked `-ECANCELED` cascades end-to-end. |
+| **Minor omissions** | Mentioned benchmarking against Lean's `libuv` (`Std.Internal.IO.Async`) and a POSIX fallback | Benchmarked against blocking `IO.FS` and C `liburing` (and bridged into `IO.Promise` / `Task` via `AsyncRing` + `eventfd`), without a `libuv` head-to-head benchmark or macOS `kqueue` backend. | Keeps the runtime focused on Linux `io_uring`, with the deterministic simulator covering macOS development and testing. |
+
+## Key Takeaways & Empirical Findings
+
+1. **Empirical confirmation of the post-POSIX thesis on small files:**
+   On 256 MiB files, `lean-io-uring` outperformed blocking `IO.FS` (`6.06 GiB/s` vs `4.69 GiB/s` buffered; `7.5×` speedup on `O_DIRECT` from `QD=1 → 64`), yet initially *lost* on `1,000 × 8 KiB` small files (`17.1 ms` vs `11.4 ms`) because `open()` was still a synchronous POSIX syscall (`2,000` `openat` syscalls in hot page cache). Moving file opening into the ring via `IORING_OP_OPENAT` eliminated all `2,000` user `openat` syscalls and collapsed `6,000` file operations into `121` `io_uring_enter` calls—confirming that partial POSIX/ring hybrids lose on metadata-heavy paths.
+
+2. **A pure-Lean ring engine tracks C `liburing` closely and scales linearly across cores:**
+   Running the SPSC ring state machine, generational `InFlightTable`, and lock-free CPS cooperative reactor in Lean reached **`5.58 GiB/s`** vs **`6.99 GiB/s`** C `liburing` (~80%) on 256 MiB `O_DIRECT` with **68.5× fewer syscalls** than blocking Lean `IO.FS`, and scaled **4.54× across 4 `SO_REUSEPORT` workers** to **`493,136 req/s`** (`p50 = 258 µs`, `p99 = 384 µs`) with zero cross-core locks or per-request heap copies.
+
+3. **Perceus RC + async DMA + cancellation requires an explicit ownership automaton:**
+   Passing raw Lean `ByteArray` pointers directly into asynchronous kernel DMA conflicts with both Perceus in-place reuse (`lean_is_exclusive`) and asynchronous cancellation (`IORING_OP_ASYNC_CANCEL` does not reclaim a buffer until the *original* operation's CQE drains). Modeling every pinned slot explicitly as `free → userOwned → kernelInFlight → cancelling → userOwned` (`Uring/Region.lean`) paired with 64-bit generational `user_data` tokens solved both DMA aliasing and ABA collisions and proved directly verifiable (`T5a–T5g`, `T7`).
+
+4. **Non-SC Release-Acquire verification is compact under View Semantics:**
+   Representing C11 acquire/release with per-slot timestamped write histories (`SlotHist`) and per-agent visibility views (`SlotView`) in `Uring/Spec/RAView.lean` (~350 LoC) sufficed to prove both positive visibility (`T3`, zero stale reads) and a mechanized negative counterexample (`relaxed_sq_tail_loses_visibility`) demonstrating that downgrading `store_release(sq_tail)` to a relaxed store genuinely loses visibility.
+
+5. **Real-world Lean 4.36 FFI & Linux `io_uring` lessons:**
+   - Scaling `http_echo` to 4 workers hit Linux's default `8 MiB` `RLIMIT_MEMLOCK` ceiling on `IORING_REGISTER_BUFFERS` (`ENOMEM`), exposing a latent C FFI bug where passing `lean_box(0)` instead of C `NULL` to `lean_decode_io_error` segfaulted on error paths, as well as lazy `lean_register_external_class` thread races (fixed with `pthread_once`).
+   - Using `IORING_SETUP_NO_SQARRAY` on Linux ≥ 6.6 eliminates the legacy `sq_array` indirection while a static identity `sq_array` keeps the logical model identical on older kernels.
+   - Avoiding `bv_decide` in `Uring.Spec.*` (proving 64-bit `UserData` bit-packing via `Nat.eq_of_testBit_eq` + `omega`) keeps all 515 `Uring.Spec` declarations free of `Lean.ofReduceBool` and `Lean.trustCompiler`.
