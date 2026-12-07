@@ -154,6 +154,21 @@ def markCancelling (t : InFlightTable α) (tok : UInt64) : Except String (InFlig
   else
     .error s!"InFlightTable.markCancelling: slot {idx} out of bounds"
 
+/-- Validate and read an active entry without retiring it (used for `IORING_CQE_F_MORE` multishot CQEs). -/
+def peek (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntry α) :=
+  let idx := (UserData.slotIdx tok).toNat
+  let g := UserData.gen tok
+  if h : idx < t.slots.size then
+    let slot := t.slots[idx]
+    if slot.gen != g then
+      .error s!"InFlightTable.peek: generation mismatch at slot {idx} (got {g}, expected {slot.gen})"
+    else
+      match slot.entry with
+      | none => .error s!"InFlightTable.peek: empty slot {idx}"
+      | some e => .ok e
+  else
+    .error s!"InFlightTable.peek: slot {idx} out of bounds (cap={t.slots.size})"
+
 /--
   Complete and remove an entry matching `tok`.
   Advances the slot's generation counter and returns the slot to `freeList`.
@@ -243,23 +258,34 @@ def submitCancel {m : Type → Type} [Monad m] [RingMem m]
 
 /-- Publish prepared SQEs via `store_release(sq_tail)` and invoke `io_uring_enter`. -/
 def flush {m : Type → Type} [Monad m] [RingMem m]
-    (eng : CoreEngine α) (minComplete : UInt32 := 0) :
+    (eng : CoreEngine α) (minComplete : UInt32 := 0) (sqpoll : Bool := false) :
     m (Except String (UInt32 × CoreEngine α)) := do
-  match ← eng.ring.submitAndWait minComplete with
+  match ← eng.ring.submitAndWait minComplete sqpoll with
   | .error e => return .error e
   | .ok (n, ring') => return .ok (n, { eng with ring := ring' })
 
-/-- Try to reap a single CQE and match it against `InFlightTable`. -/
+/--
+  Try to reap a single CQE and match it against `InFlightTable`.
+  Respects `IORING_CQE_F_MORE`: if set (multishot operation), keeps the entry active
+  in `InFlightTable` via `peek`; otherwise retires the token via `complete`.
+-/
 def reapOne {m : Type → Type} [Monad m] [RingMem m]
     (eng : CoreEngine α) : m (Except String (Option (CompletedOp α × CoreEngine α))) := do
   match ← eng.ring.tryPopCqe with
   | none => return .ok none
   | some (cqe, ring') =>
-    match eng.table.complete cqe.userData with
-    | .error e => return .error e
-    | .ok (entry, table') =>
-      return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
-                        { ring := ring', table := table' }))
+    if cqe.hasMore then
+      match eng.table.peek cqe.userData with
+      | .error e => return .error e
+      | .ok entry =>
+        return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
+                          { ring := ring', table := eng.table }))
+    else
+      match eng.table.complete cqe.userData with
+      | .error e => return .error e
+      | .ok (entry, table') =>
+        return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
+                          { ring := ring', table := table' }))
 
 /-- Drain all currently available CQEs in the CQ ring. -/
 def reapAll {m : Type → Type} [Monad m] [RingMem m]

@@ -1,33 +1,29 @@
 /-
   examples/HttpEcho.lean
 
-  M3 Demo 2: Single-Domain Async HTTP/1.1 Keep-Alive Echo Server powered by `lean-io-uring`.
+  M3 + M6 Demo: Async HTTP/1.1 Keep-Alive Echo Server powered by `lean-io-uring`.
 
-  Exercises the full socket opcode path (`IORING_OP_ACCEPT`, `IORING_OP_RECV`,
-  `IORING_OP_SEND`, `IORING_OP_CLOSE`) with automatic SQ batching across concurrent
-  client fibers under `Switch` structured concurrency.
+  Features:
+    - Single-domain SPSC `Reactor` + `Switch` structured concurrency
+    - Optional `--multishot` (`IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE`)
+    - Optional `--workers=N` (thread-per-core independent SPSC `Reactor`s bound via `SO_REUSEPORT`)
+    - Optional `--sqpoll` (`IORING_SETUP_SQPOLL`)
 
   Usage:
-    http_echo [--port=8080] [--entries=256] [--slots=256] [--max-conns=0] [--echo]
-    (`--max-conns=0` runs indefinitely; non-zero exits cleanly after N connections.)
+    http_echo [--port=8080] [--entries=256] [--slots=256] [--workers=1] [--multishot] [--sqpoll] [--max-conns=0] [--echo]
 -/
 import Uring
 
 open Uring
 
-/-- Build an HTTP/1.1 200 OK keep-alive response carrying `body`. -/
 private def buildHttpResponse (body : ByteArray) : ByteArray :=
   let hdr :=
     s!"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.size}\r\nConnection: keep-alive\r\n\r\n"
   hdr.toUTF8 ++ body
 
-/-- Pre-built static keep-alive response for zero-copy static benchmark mode. -/
 private def staticResponse : ByteArray :=
   buildHttpResponse "hello from lean-io-uring\n".toUTF8
 
-/-- Serve a single HTTP/1.1 keep-alive connection using one pinned buffer slot.
-    In default mode, preloads `staticResponse` once into `[rxMax, rxMax + resp.size)`
-    and transmits it directly via `Socket.sendSlotRangeAll` (zero per-request memcpy). -/
 private def handleClient (conn : Socket) (echoMode : Bool) (reqCounter : IO.Ref Nat) : UringM Unit := do
   UringM.withSlot fun slot => do
     let r ← UringM.getReactor
@@ -58,6 +54,28 @@ private def handleClient (conn : Socket) (echoMode : Bool) (reqCounter : IO.Ref 
         alive := false
   conn.close
 
+private def runWorker (workerId port entries slots maxConns : Nat)
+    (echoMode multishot sqpoll : Bool) : IO Nat := do
+  let reqCounter ← IO.mkRef (0 : Nat)
+  let setupFlags := if sqpoll then SetupFlags.sqpoll else SetupFlags.none
+  Reactor.run (entries := UInt32.ofNat entries) (bufSlots := UInt32.ofNat slots)
+      (bufSize := 4096) (setupFlags := setupFlags) do
+    Switch.run fun sw => do
+      let listener ← Listener.bindLoopback sw (UInt16.ofNat port) 512
+      if workerId == 0 then
+        IO.println s!"http_echo listening on 127.0.0.1:{listener.port} (entries={entries}, slots={slots}, multishot={multishot}, sqpoll={sqpoll}, echo={echoMode})"
+        (← IO.getStdout).flush
+      if multishot then
+        listener.acceptMultishot sw maxConns fun conn =>
+          handleClient conn echoMode reqCounter
+      else
+        let mut accepted : Nat := 0
+        while maxConns == 0 || accepted < maxConns do
+          let conn ← listener.accept sw
+          accepted := accepted + 1
+          sw.fork (handleClient conn echoMode reqCounter)
+  reqCounter.get
+
 private def parseNatArg (flag val : String) : IO Nat :=
   match val.toNat? with
   | some n => return n
@@ -67,8 +85,11 @@ def main (args : List String) : IO UInt32 := do
   let mut port : Nat := 8080
   let mut entries : Nat := 256
   let mut slots : Nat := 256
+  let mut workers : Nat := 1
   let mut maxConns : Nat := 0
   let mut echoMode : Bool := false
+  let mut multishot : Bool := false
+  let mut sqpoll : Bool := false
 
   for arg in args do
     if arg.startsWith "--port=" then
@@ -77,27 +98,35 @@ def main (args : List String) : IO UInt32 := do
       entries ← parseNatArg "--entries" (arg.drop 10).toString
     else if arg.startsWith "--slots=" then
       slots ← parseNatArg "--slots" (arg.drop 8).toString
+    else if arg.startsWith "--workers=" then
+      workers ← parseNatArg "--workers" (arg.drop 10).toString
     else if arg.startsWith "--max-conns=" then
       maxConns ← parseNatArg "--max-conns" (arg.drop 12).toString
     else if arg == "--echo" then
       echoMode := true
+    else if arg == "--multishot" then
+      multishot := true
+    else if arg == "--sqpoll" then
+      sqpoll := true
     else if arg == "--help" || arg == "-h" then
-      IO.println "Usage: http_echo [--port=8080] [--entries=256] [--slots=256] [--max-conns=0] [--echo]"
+      IO.println "Usage: http_echo [--port=8080] [--entries=256] [--slots=256] [--workers=1] [--multishot] [--sqpoll] [--max-conns=0] [--echo]"
       return 0
 
-  let reqCounter ← IO.mkRef (0 : Nat)
-
-  Reactor.run (entries := UInt32.ofNat entries) (bufSlots := UInt32.ofNat slots) (bufSize := 4096) do
-    Switch.run fun sw => do
-      let listener ← Listener.bindLoopback sw (UInt16.ofNat port) 512
-      IO.println s!"http_echo listening on 127.0.0.1:{listener.port} (entries={entries}, slots={slots}, echo={echoMode})"
-      (← IO.getStdout).flush
-      let mut accepted : Nat := 0
-      while maxConns == 0 || accepted < maxConns do
-        let conn ← listener.accept sw
-        accepted := accepted + 1
-        sw.fork (handleClient conn echoMode reqCounter)
-
-  let totalReqs ← reqCounter.get
-  IO.println s!"http_echo exited cleanly after serving {totalReqs} requests"
+  let nWorkers := max 1 workers
+  if nWorkers == 1 then
+    let totalReqs ← runWorker 0 port entries slots maxConns echoMode multishot sqpoll
+    IO.println s!"http_echo exited cleanly after serving {totalReqs} requests"
+  else
+    IO.println s!"http_echo spawning {nWorkers} independent SO_REUSEPORT SPSC reactors on port {port}"
+    (← IO.getStdout).flush
+    let mut tasks : Array (Task (Except IO.Error Nat)) := #[]
+    for wid in [:nWorkers] do
+      let t ← IO.asTask (prio := .dedicated) (runWorker wid port entries slots maxConns echoMode multishot sqpoll)
+      tasks := tasks.push t
+    let mut totalReqs : Nat := 0
+    for t in tasks do
+      match t.get with
+      | .ok n => totalReqs := totalReqs + n
+      | .error e => throw e
+    IO.println s!"http_echo ({nWorkers} workers) exited cleanly after serving {totalReqs} requests"
   return 0

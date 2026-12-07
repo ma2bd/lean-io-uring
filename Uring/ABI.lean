@@ -209,6 +209,17 @@ def errno? (cqe : RawCqe) : Option UInt32 :=
     some (-cqe.res).toUInt32
   else
     none
+
+/-- True when `IORING_CQE_F_MORE` is set (multishot operation will produce further CQEs). -/
+def hasMore (cqe : RawCqe) : Bool :=
+  (cqe.flags &&& CqeFlags.more) != 0
+
+/-- Extract the kernel-selected buffer ID when `IORING_CQE_F_BUFFER` is set. -/
+def bufferId? (cqe : RawCqe) : Option UInt16 :=
+  if (cqe.flags &&& CqeFlags.buffer) != 0 then
+    some (cqe.flags >>> CqeFlags.bufferShift).toUInt16
+  else
+    none
 end RawCqe
 
 end Uring

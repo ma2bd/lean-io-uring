@@ -26,6 +26,13 @@ def RawRegion : Type := RawRegionPointed.type
 
 instance : Nonempty RawRegion := RawRegionPointed.property
 
+private opaque RawBufRingPointed : NonemptyType
+
+/-- Opaque handle wrapping the C `raw_buf_ring_t` provided buffer ring (`IORING_REGISTER_PBUF_RING`). -/
+def RawBufRing : Type := RawBufRingPointed.type
+
+instance : Nonempty RawBufRing := RawBufRingPointed.property
+
 namespace RawRing
 
 @[extern "lean_uring_setup"]
@@ -122,6 +129,23 @@ opaque readBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
     (len : UInt32) : IO ByteArray
 
 end RawRegion
+
+namespace RawBufRing
+
+@[extern "lean_uring_buf_ring_create"]
+opaque create (ring : @& RawRing) (entries : UInt32) (bufSize : UInt32) (bgid : UInt16) :
+    IO RawBufRing
+
+@[extern "lean_uring_buf_ring_read"]
+opaque readBytes (br : @& RawBufRing) (bid : UInt16) (len : UInt32) : IO ByteArray
+
+@[extern "lean_uring_buf_ring_recycle"]
+opaque recycle (br : @& RawBufRing) (bid : UInt16) : BaseIO Unit
+
+@[extern "lean_uring_buf_ring_destroy"]
+opaque destroy (ring : @& RawRing) (br : @& RawBufRing) : IO Unit
+
+end RawBufRing
 
 /- Portable POSIX file/pipe/socket helpers (implemented in `c/uring_shim.c`). -/
 namespace Posix

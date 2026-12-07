@@ -660,8 +660,79 @@ def testM5LinkedTimeout : IO Unit := do
     throw (IO.userError s!"M5.4 expected -ECANCELED for linked read, got res={opCqe.res}")
   IO.println s!"[PASS] M5.4 Linux IOSQE_IO_LINK + IORING_OP_LINK_TIMEOUT (read=-ECANCELED, timeout_res={tsCqe.res})"
 
+/-- M6.1: Single `IORING_ACCEPT_MULTISHOT` SQE accepting 8 concurrent TCP connections. -/
+def testM6MultishotAccept : IO Unit := do
+  let nClients : Nat := 8
+  let doneRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 1024) do
+    Switch.run fun sw => do
+      let listener ← Listener.bindLoopback sw 0 64
+      -- Arm ONE single multishot accept SQE for all 8 connections
+      sw.fork do
+        listener.acceptMultishot sw nClients fun conn => do
+          let req ← conn.recv 512
+          if req.size > 0 then conn.sendAll req
+          conn.close
+      for i in [:nClients] do
+        sw.fork do
+          Switch.run fun csw => do
+            let sock ← Socket.connectLoopback csw listener.port
+            let msg := s!"multishot-client-{i}".toUTF8
+            sock.sendAll msg
+            let reply ← sock.recv 512
+            if reply != msg then
+              throw (IO.userError s!"M6.1 multishot echo mismatch on client {i}")
+            doneRef.modify (· + 1)
+      UringM.yield
+  let got ← doneRef.get
+  if got != nClients then
+    throw (IO.userError s!"M6.1 expected {nClients} multishot echoes, got {got}")
+  IO.println s!"[PASS] M6.1 Linux IORING_ACCEPT_MULTISHOT + IORING_CQE_F_MORE ({got} conns from 1 SQE)"
+
+/-- M6.2: Provided Buffer Ring (`IORING_REGISTER_PBUF_RING` + `IOSQE_BUFFER_SELECT`) across wrap-around. -/
+def testM6ProvidedBufRing : IO Unit := do
+  let rounds : Nat := 24 -- exceeds 8-entry BufRing (3× ring wrap-around + recycle!)
+  Reactor.run (entries := 32) (bufSlots := 4) (bufSize := 1024) do
+    Switch.run fun sw => do
+      let br ← BufRing.create sw 8 512 7
+      let listener ← Listener.bindLoopback sw 0 16
+      let srvSockRef : IO.Ref (Option Socket) ← IO.mkRef none
+      sw.fork do
+        let s ← listener.accept sw
+        srvSockRef.set (some s)
+        for i in [:rounds] do
+          let got ← br.recvFrom s
+          let expected := s!"pbuf-ring-round-{i}".toUTF8
+          if got != expected then
+            throw (IO.userError s!"M6.2 round {i} mismatch")
+          s.sendAll got
+        s.close
+      let cli ← Socket.connectLoopback sw listener.port
+      for i in [:rounds] do
+        let msg := s!"pbuf-ring-round-{i}".toUTF8
+        cli.sendAll msg
+        let reply ← cli.recv 512
+        if reply != msg then
+          throw (IO.userError s!"M6.2 client round {i} mismatch")
+      cli.close
+  IO.println s!"[PASS] M6.2 Linux IORING_REGISTER_PBUF_RING + IOSQE_BUFFER_SELECT ({rounds} rounds, 3x wrap-around)"
+
+/-- M6.3: `IORING_SETUP_SQPOLL` kernel-polled submission queue (zero-syscall submit path). -/
+def testM6Sqpoll : IO Unit := do
+  let count ← Reactor.run (entries := 32) (bufSlots := 2) (bufSize := 1024)
+      (setupFlags := SetupFlags.sqpoll) do
+    let mut ok : Nat := 0
+    for _ in [:200] do
+      let cqe ← UringM.submitOp .nop
+      if !cqe.isOk then throw (IO.userError s!"M6.3 SQPOLL NOP failed: {cqe.res}")
+      ok := ok + 1
+    return ok
+  if count != 200 then
+    throw (IO.userError s!"M6.3 expected 200 SQPOLL NOPs, got {count}")
+  IO.println s!"[PASS] M6.3 Linux IORING_SETUP_SQPOLL ({count} kernel-polled NOPs)"
+
 def main : IO UInt32 := do
-  IO.println "=== M0 + M1 + M2 + M5: lean-io-uring test suite ==="
+  IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
   -- M0 checks
   let g4 : RingGeom := ⟨2, by decide, by decide⟩
@@ -705,5 +776,10 @@ def main : IO UInt32 := do
   testM5TimeoutSleep
   testM5LinkedTimeout
 
-  IO.println "=== All M0 + M1 + M2 + M5 checks passed ==="
+  -- M6 checks
+  testM6MultishotAccept
+  testM6ProvidedBufRing
+  testM6Sqpoll
+
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 checks passed ==="
   return 0

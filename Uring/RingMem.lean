@@ -87,10 +87,15 @@ def tryPushSqe {m : Type → Type} [Monad m] [RingMem m]
 
 /--
   Publish all locally prepared SQEs via `storeSqTailRelease` and call `io_uring_enter`.
-  If `minComplete > 0` or `IORING_SQ_CQ_OVERFLOW` is set, passes `IORING_ENTER_GETEVENTS`.
+  Supports both standard mode and `IORING_SETUP_SQPOLL` (`sqpoll := true`):
+    - In `SQPOLL` mode, skips `io_uring_enter` entirely when `minComplete == 0`, `!cqOverflow`,
+      and `IORING_SQ_NEED_WAKEUP` is clear (zero-syscall submission!).
+    - Passes `IORING_ENTER_SQ_WAKEUP` when `IORING_SQ_NEED_WAKEUP` is set.
+    - Passes `IORING_ENTER_GETEVENTS` when `minComplete > 0` or `IORING_SQ_CQ_OVERFLOW` is set.
 -/
 def submitAndWait {m : Type → Type} [Monad m] [RingMem m]
-    (s : RingState) (minComplete : UInt32 := 0) : m (Except String (UInt32 × RingState)) := do
+    (s : RingState) (minComplete : UInt32 := 0) (sqpoll : Bool := false) :
+    m (Except String (UInt32 × RingState)) := do
   let toSubmit := s.pendingSubmit
   let mut st := s
   if toSubmit > 0 then
@@ -98,13 +103,19 @@ def submitAndWait {m : Type → Type} [Monad m] [RingMem m]
     st := { st with sqPubTail := st.sqTail }
   let sqFlags ← RingMem.loadSqFlagsAcquire
   let cqOverflow := (sqFlags &&& SqFlags.cqOverflow) != 0
-  let needEnter := toSubmit > 0 || minComplete > 0 || cqOverflow
+  let needWakeup := sqpoll && ((sqFlags &&& SqFlags.needWakeup) != 0)
+  let needEnter :=
+    if sqpoll then needWakeup || minComplete > 0 || cqOverflow
+    else toSubmit > 0 || minComplete > 0 || cqOverflow
   if !needEnter then
     let freshCqTail ← RingMem.loadCqTailAcquire
     return .ok (0, { st with cqTail := freshCqTail })
-  let enterFlags :=
+  let mut enterFlags : UInt32 :=
     if minComplete > 0 || cqOverflow then EnterFlags.getEvents else EnterFlags.none
-  match ← RingMem.enter toSubmit minComplete enterFlags with
+  if needWakeup then
+    enterFlags := enterFlags ||| EnterFlags.sqWakeup
+  let submitArg := if sqpoll then 0 else toSubmit
+  match ← RingMem.enter submitArg minComplete enterFlags with
   | .error e => return .error e
   | .ok submitted =>
     let freshSqHead ← RingMem.loadSqHeadAcquire

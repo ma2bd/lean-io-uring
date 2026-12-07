@@ -243,6 +243,46 @@ def accept (l : Listener) (clientSw : Switch) : UringM Socket := do
   let clientFd ← l.sw.submitChecked (.accept l.fd)
   Socket.attach clientSw clientFd
 
+/--
+  Arm a single multishot `IORING_OP_ACCEPT` (`IORING_ACCEPT_MULTISHOT`) that invokes
+  `onConn` for every incoming connection (forked onto `clientSw`) until `maxConns`
+  connections have been accepted (or indefinitely if `maxConns == 0`).
+  Automatically cancels and drains the multishot accept SQE when `maxConns` is reached.
+-/
+def acceptMultishot (l : Listener) (clientSw : Switch) (maxConns : Nat := 0)
+    (onConn : Socket → UringM Unit) : UringM Unit := ⟨fun r k => do
+  let countRef ← IO.mkRef (0 : Nat)
+  let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
+  let finishedRef ← IO.mkRef false
+  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+    let first ← finishedRef.modifyGet fun d => (!d, true)
+    if first then k res
+  let onEvent : RawCqe → IO Unit := fun cqe => do
+    if cqe.isOk then
+      let clientFd := cqe.res
+      let n ← countRef.modifyGet fun c => (c + 1, c + 1)
+      let spawnAct : UringM Unit := do
+        let sock ← Socket.attach clientSw clientFd
+        clientSw.fork (onConn sock)
+      spawnAct.runK r fun _ => pure ()
+      if maxConns > 0 && n ≥ maxConns && cqe.hasMore then
+        if let some tok ← tokRef.get then
+          r.cancelToken tok
+      if !cqe.hasMore then
+        completeOnce (.ok ())
+    else
+      if !cqe.hasMore then
+        -- Normal termination via -ECANCELED after hitting maxConns
+        if cqe.errno? == some Errno.ecanceled && maxConns > 0 then
+          completeOnce (.ok ())
+        else
+          completeOnce (.error (IO.userError s!"acceptMultishot failed with res={cqe.res}"))
+  try
+    let tok ← r.submitMultishot (.accept l.fd 0 AcceptFlags.multishot.toUInt16) onEvent
+    tokRef.set (some tok)
+  catch e =>
+    completeOnce (.error e)⟩
+
 /-- Explicitly close the listener asynchronously via `IORING_OP_CLOSE` (idempotent). -/
 def close (l : Listener) : UringM Unit := do
   let already ← l.closed.modifyGet fun c => (c, true)
@@ -251,6 +291,47 @@ def close (l : Listener) : UringM Unit := do
     pure ()
 
 end Listener
+
+/-- Provided Buffer Ring (`IORING_REGISTER_PBUF_RING`) attached to a `Switch`. -/
+structure BufRing where
+  private mk ::
+  raw        : RawBufRing
+  bgid       : UInt16
+  bufSize    : UInt32
+  private sw : Switch
+
+namespace BufRing
+
+/-- Create and register a power-of-two provided buffer ring on the current reactor,
+    automatically unregistering and unmapping it when `sw` closes. -/
+def create (sw : Switch) (entries : UInt32) (bufSize : UInt32) (bgid : UInt16 := 0) :
+    UringM BufRing := do
+  let r ← UringM.getReactor
+  let raw ← RawBufRing.create r.ring.raw entries bufSize bgid
+  let br : BufRing := ⟨raw, bgid, bufSize, sw⟩
+  sw.onRelease (do RawBufRing.destroy r.ring.raw raw)
+  return br
+
+/-- Zero-preallocation `IORING_OP_RECV` using `IOSQE_BUFFER_SELECT`: kernel selects a
+    buffer `bid` from `br` only when data arrives. Returns empty `ByteArray` on peer EOF,
+    otherwise copies out and immediately recycles `bid` back to the kernel. -/
+def recvFrom (br : BufRing) (sock : Socket) : UringM ByteArray := do
+  let cqe ← br.sw.submitOp (.recvBufRing sock.fd br.bgid 0 0) none
+  if !cqe.isOk then
+    throw (IO.userError s!"BufRing.recvFrom failed with res={cqe.res}")
+  let n := cqe.res.toNatClampNeg
+  if n == 0 then
+    if let some bid := cqe.bufferId? then
+      RawBufRing.recycle br.raw bid
+    return ByteArray.empty
+  match cqe.bufferId? with
+  | none => throw (IO.userError "BufRing.recvFrom: CQE missing IORING_CQE_F_BUFFER")
+  | some bid =>
+    let bs ← RawBufRing.readBytes br.raw bid (UInt32.ofNat n)
+    RawBufRing.recycle br.raw bid
+    return bs
+
+end BufRing
 
 /-! ### Eio-Inspired Streaming Abstractions (`Flow.Source`, `Flow.Sink`, `Flow.copy`) -/
 
