@@ -3,6 +3,7 @@ open System Lake DSL
 
 package «lean-io-uring» where
   version := v!"0.1.0"
+  license := "MIT OR Apache-2.0"
   leanOptions := #[
     ⟨`weak.warningAsError, true⟩
   ]

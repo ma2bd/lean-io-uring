@@ -108,3 +108,14 @@ intentional architectural deviations:
    - Scaling `http_echo` to 4 workers hit Linux's default `8 MiB` `RLIMIT_MEMLOCK` ceiling on `IORING_REGISTER_BUFFERS` (`ENOMEM`), exposing a latent C FFI bug where passing `lean_box(0)` instead of C `NULL` to `lean_decode_io_error` segfaulted on error paths, as well as lazy `lean_register_external_class` thread races (fixed with `pthread_once`).
    - Using `IORING_SETUP_NO_SQARRAY` on Linux ≥ 6.6 eliminates the legacy `sq_array` indirection while a static identity `sq_array` keeps the logical model identical on older kernels.
    - Avoiding `bv_decide` in `Uring.Spec.*` (proving 64-bit `UserData` bit-packing via `Nat.eq_of_testBit_eq` + `omega`) keeps all 515 `Uring.Spec` declarations free of `Lean.ofReduceBool` and `Lean.trustCompiler`.
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option (`MIT OR Apache-2.0`). Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in this repository shall be dual-licensed as above, without
+any additional terms or conditions.
