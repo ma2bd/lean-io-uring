@@ -10,17 +10,23 @@ namespace Uring
 
 /-- Power-of-two ring geometry (`cap = 2^log2Cap`, `1 ≤ log2Cap ≤ 15`, i.e. 2..32768). -/
 structure RingGeom where
+  /-- Base-2 logarithm of the ring capacity. -/
   log2Cap : Nat
+  /-- Lower bound guaranteeing at least 2 slots. -/
   hMin    : 1 ≤ log2Cap
+  /-- Upper bound matching Linux's 32768-entry SQ limit. -/
   hMax    : log2Cap ≤ 15
   deriving Repr, DecidableEq
 
 namespace RingGeom
 
+/-- Ring capacity `2^log2Cap`. -/
 def cap (g : RingGeom) : Nat := 1 <<< g.log2Cap
 
+/-- Bitmask `cap - 1` as a natural number. -/
 def maskNat (g : RingGeom) : Nat := g.cap - 1
 
+/-- Bitmask `cap - 1` as a 32-bit unsigned integer for index masking. -/
 def mask (g : RingGeom) : UInt32 := UInt32.ofNat g.maskNat
 
 theorem cap_pos (g : RingGeom) : 0 < g.cap := by
@@ -78,18 +84,31 @@ end RingGeom
 
 /-- Supported subset of Linux `io_uring` opcodes (checked by `c/abi_check.c`). -/
 inductive Opcode where
+  /-- `IORING_OP_NOP` (0): no-op for ring wakeup and testing. -/
   | nop
+  /-- `IORING_OP_READ_FIXED` (4): zero-copy read into a registered buffer slot. -/
   | readFixed
+  /-- `IORING_OP_WRITE_FIXED` (5): zero-copy write from a registered buffer slot. -/
   | writeFixed
+  /-- `IORING_OP_TIMEOUT` (11): relative or absolute timer expiry (`-ETIME`). -/
   | timeout
+  /-- `IORING_OP_ACCEPT` (13): single-shot or multishot TCP accept. -/
   | accept
+  /-- `IORING_OP_ASYNC_CANCEL` (14): cancel an in-flight operation by `user_data` token. -/
   | asyncCancel
+  /-- `IORING_OP_LINK_TIMEOUT` (15): deadline bound linked to a preceding `IOSQE_IO_LINK` SQE. -/
   | linkTimeout
+  /-- `IORING_OP_OPENAT` (18): asynchronous path open relative to `dirfd` (`AT_FDCWD`). -/
   | openat
+  /-- `IORING_OP_CLOSE` (19): asynchronous file descriptor close. -/
   | close
+  /-- `IORING_OP_READ` (22): vectored-free positional read into a raw address. -/
   | read
+  /-- `IORING_OP_WRITE` (23): positional write from a raw address. -/
   | write
+  /-- `IORING_OP_SEND` (26): socket send. -/
   | send
+  /-- `IORING_OP_RECV` (27): socket receive (supports `IOSQE_BUFFER_SELECT`). -/
   | recv
   deriving Repr, DecidableEq
 
@@ -168,36 +187,54 @@ def atFdcwd : Int32 := -100
 
 /- Generational `user_data` packing: `(generation <<< 32) ||| slotIdx` prevents ABA collisions. -/
 namespace UserData
+/-- Pack a 32-bit generation counter and 32-bit slot index into a 64-bit `user_data` token. -/
 def pack (gen slotIdx : UInt32) : UInt64 :=
   (gen.toUInt64 <<< 32) ||| slotIdx.toUInt64
 
+/-- Extract the upper 32-bit generation counter from a packed `user_data` token. -/
 def gen (ud : UInt64) : UInt32 := (ud >>> 32).toUInt32
+
+/-- Extract the lower 32-bit slot index from a packed `user_data` token. -/
 def slotIdx (ud : UInt64) : UInt32 := ud.toUInt32
 end UserData
 
 /-- Logical model of the 64-byte `struct io_uring_sqe`. -/
 structure RawSqe where
+  /-- Operation code (`IORING_OP_*`). -/
   opcode   : UInt8  := 0
+  /-- Per-SQE flags (`IOSQE_*`, e.g., `IOSQE_IO_LINK`, `IOSQE_FIXED_FILE`, `IOSQE_BUFFER_SELECT`). -/
   flags    : UInt8  := 0
+  /-- I/O priority or multishot accept flags (`IORING_ACCEPT_MULTISHOT`). -/
   ioprio   : UInt16 := 0
+  /-- Target file descriptor or registered fixed-file slot index. -/
   fd       : Int32  := -1
+  /-- File offset, timeout count, or auxiliary pointer field (`off` / `addr2`). -/
   off      : UInt64 := 0
+  /-- Buffer address, path pointer, timespec pointer, or target cancel token (`addr`). -/
   addr     : UInt64 := 0
+  /-- Byte length, mode bits, or timespec count (`len`). -/
   len      : UInt32 := 0
+  /-- Operation-specific flags (`open_flags`, `rw_flags`, `msg_flags`, `timeout_flags`). -/
   opFlags  : UInt32 := 0
+  /-- Opaque 64-bit generational completion token echoed back in the CQE. -/
   userData : UInt64 := 0
+  /-- Registered fixed-buffer index (`IORING_REGISTER_BUFFERS`) or provided buffer group ID (`bgid`). -/
   bufIndex : UInt16 := 0
   deriving Repr, DecidableEq, Inhabited
 
 namespace RawSqe
+/-- Construct an `IORING_OP_NOP` SQE carrying `userData`. -/
 def nop (userData : UInt64) : RawSqe :=
   { opcode := Opcode.nop.toUInt8, fd := -1, userData := userData }
 end RawSqe
 
 /-- Logical model of the 16-byte `struct io_uring_cqe`. -/
 structure RawCqe where
+  /-- Echoed 64-bit `user_data` token identifying the originating submission. -/
   userData : UInt64 := 0
+  /-- Operation result: non-negative byte count / fd on success, or `-errno` on failure. -/
   res      : Int32  := 0
+  /-- Completion flags (`IORING_CQE_F_BUFFER`, `IORING_CQE_F_MORE`, and encoded buffer ID). -/
   flags    : UInt32 := 0
   deriving Repr, DecidableEq, Inhabited
 

@@ -24,16 +24,24 @@ namespace Uring
 
 /-- Internal mutable state of a single-domain SPSC `io_uring` reactor. -/
 structure ReactorState where
+  /-- Core ring engine mapping in-flight tokens to completion callbacks. -/
   eng            : CoreEngine (RawCqe → IO Unit)
+  /-- Registered page-aligned pinned fixed-buffer pool (`IORING_REGISTER_BUFFERS`). -/
   pool           : RegionPool
+  /-- FIFO queue of runnable cooperative fiber continuations. -/
   readyQueue     : Array (IO Unit) := #[]
+  /-- Fibers suspended waiting for a free pinned buffer slot in `pool`. -/
   slotWaiters    : Array (SlotId → IO Unit) := #[]
+  /-- Fibers suspended due to SQ/CQ admission backpressure. -/
   submitWaiters  : Array (IO Unit) := #[]
 
 /-- Handle to the single-domain SPSC reactor running on the current OS thread. -/
 structure Reactor where
+  /-- Underlying `LinuxRing` owned exclusively by this reactor thread. -/
   ring   : LinuxRing
+  /-- Single-threaded mutable reference to `ReactorState` (zero mutexes). -/
   state  : IO.Ref ReactorState
+  /-- True when the ring was opened with `IORING_SETUP_SQPOLL`. -/
   sqpoll : Bool := false
 
 /--
@@ -43,6 +51,7 @@ structure Reactor where
   across arbitrarily long I/O loops.
 -/
 structure UringM (α : Type) where
+  /-- CPS runner taking the active `Reactor` and a result/error continuation. -/
   runK : Reactor → (Except IO.Error α → IO Unit) → IO Unit
 
 instance : Monad UringM where
@@ -438,7 +447,9 @@ structure SwitchState where
   is guaranteed to finish/drain and close before `Switch.run` returns—whether normally or via error.
 -/
 structure Switch where
+  /-- Reactor hosting all fibers and I/O operations attached to this switch. -/
   reactor : Reactor
+  /-- Mutable scope state tracking pending fibers, active tokens, and LIFO cleanups. -/
   state   : IO.Ref SwitchState
 
 namespace Switch

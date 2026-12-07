@@ -227,14 +227,20 @@ end Posix
 
 /-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeom`. -/
 structure LinuxRing where
+  /-- Opaque handle to the `mmap`ed C `uring_ring_t` ring descriptor. -/
   raw      : RawRing
+  /-- Validated Submission Queue power-of-two geometry. -/
   sqGeom   : RingGeom
+  /-- Validated Completion Queue power-of-two geometry. -/
   cqGeom   : RingGeom
+  /-- Kernel feature bitmask reported by `io_uring_setup` (`IORING_FEAT_*`). -/
   features : UInt32
+  /-- True when the kernel enabled `IORING_SETUP_NO_SQARRAY` (Linux ≥ 6.6). -/
   noSqArr  : Bool
 
 namespace LinuxRing
 
+/-- Open a new Linux `io_uring` instance with `entries` SQ slots and optional `IORING_SETUP_*` flags. -/
 def openRing (entries : UInt32) (flags : UInt32 := 0) : IO LinuxRing := do
   let raw ← RawRing.setup entries flags
   let sqE ← RawRing.sqEntries raw

@@ -220,6 +220,7 @@ end Socket
 structure Listener where
   private mk ::
   private fd     : Int32
+  /-- Bound local TCP port number. -/
   port           : UInt16
   private closed : IO.Ref Bool
   private sw     : Switch
@@ -295,8 +296,11 @@ end Listener
 /-- Provided Buffer Ring (`IORING_REGISTER_PBUF_RING`) attached to a `Switch`. -/
 structure BufRing where
   private mk ::
+  /-- Backing C `RawBufRing` mmap and descriptor table. -/
   raw        : RawBufRing
+  /-- Buffer group identifier passed to `IOSQE_BUFFER_SELECT`. -/
   bgid       : UInt16
+  /-- Byte capacity of each buffer entry in the ring. -/
   bufSize    : UInt32
   private sw : Switch
 

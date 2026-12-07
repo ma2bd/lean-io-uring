@@ -24,9 +24,13 @@ namespace Uring.Spec
 /-- Causality upper-bound invariant: no agent or atomic fence view can ever exceed
     a slot's `latestTs` (no reading from the future). -/
 structure RAViewBounded {sqG cqG : RingGeom} (w : RAWorld sqG cqG) : Prop where
+  /-- Userspace CQ view never exceeds any slot's latest write timestamp. -/
   userCqLe    : ∀ s, w.userCqView s ≤ (w.cqMem s).latestTs
+  /-- Kernel CQ view never exceeds any slot's latest write timestamp. -/
   kernelCqLe  : ∀ s, w.kernelCqView s ≤ (w.cqMem s).latestTs
+  /-- Released `cqTailRelView` never exceeds any slot's latest write timestamp. -/
   cqTailRelLe : ∀ s, w.cqTailRelView s ≤ (w.cqMem s).latestTs
+  /-- Released `cqHeadRelView` never exceeds any slot's latest write timestamp. -/
   cqHeadRelLe : ∀ s, w.cqHeadRelView s ≤ (w.cqMem s).latestTs
 
 theorem RAViewBounded.init (sqG cqG : RingGeom) : RAViewBounded (RAWorld.init sqG cqG) where
@@ -91,12 +95,19 @@ theorem RAReach.trans {sqG cqG : RingGeom} {w₁ w₂ w₃ : RAWorld sqG cqG}
 /-- Synchronization invariant tying the executable `RingState` cursors (`UInt32`)
     to the unbounded ghost cursors of the weak-memory `RAWorld`. -/
 structure RingSync {sqG cqG : RingGeom} (st : RingState) (w : RAWorld sqG cqG) : Prop where
+  /-- Executable SQ geometry matches the weak-memory model's `sqG`. -/
   sqGeomEq   : st.sqGeom = sqG
+  /-- Executable CQ geometry matches the weak-memory model's `cqG`. -/
   cqGeomEq   : st.cqGeom = cqG
+  /-- Executable cached `sqHead` equals `UInt32.ofNat w.userCachedSqHead`. -/
   sqHeadEq   : st.sqHead = UInt32.ofNat w.userCachedSqHead
+  /-- Executable local `sqTail` equals `UInt32.ofNat w.userSqTail`. -/
   sqTailEq   : st.sqTail = UInt32.ofNat w.userSqTail
+  /-- Executable published `sqPubTail` equals `UInt32.ofNat w.sqPubTail`. -/
   sqPubEq    : st.sqPubTail = UInt32.ofNat w.sqPubTail
+  /-- Executable `cqHead` equals `UInt32.ofNat w.cqHead`. -/
   cqHeadEq   : st.cqHead = UInt32.ofNat w.cqHead
+  /-- Executable cached `cqTail` equals `UInt32.ofNat w.userCachedCqTail`. -/
   cqTailEq   : st.cqTail = UInt32.ofNat w.userCachedCqTail
 
 /-- Weak-memory `RingMem` execution monad operating directly on `RAWorld`. -/

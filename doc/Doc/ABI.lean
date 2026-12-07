@@ -38,15 +38,20 @@ modulo `2^32`. Because `2^k` divides `2^32`, masking an index with `cap - 1` alw
 
 # Opcodes and entry layouts
 
-The current opcode set covers the core file, socket, fixed-buffer, and cancellation operations
-required by the proposal (`read`, `write`, `accept`, `recv`, `send`, `close`, plus `nop`,
-`readFixed`, `writeFixed`, and `asyncCancel`).
+The opcode set covers the core file, socket, fixed-buffer, cancellation, metadata (`openat`),
+timeout (`timeout`, `linkTimeout`), and multishot / provided-buffer operations (`read`, `write`,
+`accept`, `recv`, `send`, `close`, `nop`, `readFixed`, `writeFixed`, `asyncCancel`, `openat`,
+`timeout`, `linkTimeout`, and `recv` with `IOSQE_BUFFER_SELECT`).
 
 {docstring Opcode}
 
 {docstring RawSqe}
 
 {docstring RawCqe}
+
+{docstring RawCqe.hasMore}
+
+{docstring RawCqe.bufferId?}
 
 # Generational `user_data` tokens
 

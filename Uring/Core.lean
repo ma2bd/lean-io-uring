@@ -13,19 +13,33 @@ namespace Uring
 
 /-- High-level typed descriptor of every supported `io_uring` SQE operation. -/
 inductive CoreOp where
+  /-- `IORING_OP_NOP`: no-op operation completing immediately with `res = 0`. -/
   | nop
+  /-- `IORING_OP_READ`: positional read from `fd` into pinned memory address `addr`. -/
   | read        (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  /-- `IORING_OP_WRITE`: positional write to `fd` from pinned memory address `addr`. -/
   | write       (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  /-- `IORING_OP_READ_FIXED`: zero-copy read into registered fixed-buffer slot `bufIdx`. -/
   | readFixed   (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  /-- `IORING_OP_WRITE_FIXED`: zero-copy write from registered fixed-buffer slot `bufIdx`. -/
   | writeFixed  (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  /-- `IORING_OP_OPENAT`: asynchronous path open relative to `dirfd` (`AT_FDCWD`). -/
   | openat      (dirfd : Int32) (pathAddr : UInt64) (nativeFlags : UInt32) (mode : UInt32 := 0o644)
+  /-- `IORING_OP_ACCEPT`: single-shot or multishot (`AcceptFlags.multishot`) TCP accept. -/
   | accept      (fd : Int32) (flags : UInt32 := 0) (ioprio : UInt16 := 0)
+  /-- `IORING_OP_RECV`: socket receive into pinned memory address `addr`. -/
   | recv        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  /-- `IORING_OP_RECV` with `IOSQE_BUFFER_SELECT` selecting a buffer from provided group `bufGroup`. -/
   | recvBufRing (fd : Int32) (bufGroup : UInt16) (len : UInt32 := 0) (flags : UInt32 := 0)
+  /-- `IORING_OP_SEND`: socket send from pinned memory address `addr`. -/
   | send        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  /-- `IORING_OP_CLOSE`: asynchronous file descriptor close. -/
   | close       (fd : Int32)
+  /-- `IORING_OP_ASYNC_CANCEL`: asynchronous cancellation targeting in-flight `targetToken`. -/
   | asyncCancel (targetToken : UInt64) (flags : UInt32 := 0)
+  /-- `IORING_OP_TIMEOUT`: timer expiring after the relative `struct __kernel_timespec` at `tsAddr`. -/
   | timeout     (tsAddr : UInt64) (count : UInt64 := 0) (flags : UInt32 := 0)
+  /-- `IORING_OP_LINK_TIMEOUT`: deadline linked to the immediately preceding `IOSQE_IO_LINK` SQE. -/
   | linkTimeout (tsAddr : UInt64) (flags : UInt32 := 0)
   deriving Repr, DecidableEq, Inhabited
 
@@ -75,9 +89,13 @@ def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) (sqeFlags : UInt8 := SqeFl
 
 /-- Metadata tracked for each in-flight submission in `InFlightTable`. -/
 structure InFlightEntry (α : Type) where
+  /-- Typed `CoreOp` that was submitted to the SQ ring. -/
   op         : CoreOp
+  /-- Optional pinned `RegionPool` slot loaned to the kernel for this op. -/
   bufSlot    : Option SlotId := none
+  /-- True once `markCancelling` has been called for this in-flight operation. -/
   cancelling : Bool := false
+  /-- Caller-attached continuation or completion metadata. -/
   payload    : α
   deriving Repr, Inhabited
 
@@ -93,8 +111,11 @@ structure TableSlot (α : Type) where
   stale or duplicate completion token is immediately detected (ABA prevention).
 -/
 structure InFlightTable (α : Type) where
+  /-- Fixed-size array of generational slab slots. -/
   slots    : Array (TableSlot α)
+  /-- Stack of available slot indices ready for O(1) allocation. -/
   freeList : List UInt32
+  /-- Number of currently active in-flight operations in the table. -/
   inFlight : Nat := 0
   deriving Repr
 
@@ -196,10 +217,13 @@ def complete (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntr
 
 end InFlightTable
 
-/-- Result returned by `CoreEngine.reapOne` / `reapAll`. -/
+/-- Reaped completion record returned by `CoreEngine.reapOne` / `reapAll`. -/
 structure CompletedOp (α : Type) where
+  /-- Original 64-bit generational `user_data` token. -/
   token : UInt64
+  /-- Raw 16-byte CQE returned by the kernel. -/
   cqe   : RawCqe
+  /-- Matching `InFlightEntry` recovered from `InFlightTable`. -/
   entry : InFlightEntry α
   deriving Repr, Inhabited
 
@@ -209,7 +233,9 @@ structure CompletedOp (α : Type) where
   Generic over any `[Monad m] [RingMem m]`.
 -/
 structure CoreEngine (α : Type) where
+  /-- Userspace-local SQ/CQ cursor state machine. -/
   ring  : RingState
+  /-- Generational slab table tracking active in-flight submissions. -/
   table : InFlightTable α
   deriving Repr
 

@@ -51,9 +51,11 @@ the original operation's CQE has actually drained from the CQ ring.
 
 # Typed operations and generational `InFlightTable` (`Uring/Core.lean`)
 
-`CoreOp` encodes all ten supported SQE operations into 64-byte `RawSqe` descriptors.
-`InFlightTable` maps active 64-bit generational `user_data` tokens to their metadata, rejecting
-any stale, out-of-bounds, or duplicate completion token (ABA prevention).
+`CoreOp` encodes all supported SQE operations—including `openat`, `timeout`, `linkTimeout`,
+multishot `accept`, and buffer-select `recv`—into 64-byte `RawSqe` descriptors. `InFlightTable`
+maps active 64-bit generational `user_data` tokens to their metadata, supporting non-destructive
+`peek` for `IORING_CQE_F_MORE` multishot streams and rejecting any stale, out-of-bounds, or
+duplicate final completion token (ABA prevention).
 
 {docstring CoreOp}
 
@@ -64,6 +66,8 @@ any stale, out-of-bounds, or duplicate completion token (ABA prevention).
 {docstring InFlightTable}
 
 {docstring InFlightTable.insert}
+
+{docstring InFlightTable.peek}
 
 {docstring InFlightTable.markCancelling}
 

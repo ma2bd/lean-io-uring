@@ -16,6 +16,7 @@ namespace Uring.Spec
 
 /-! ### Helper Lemmas on `SlotHist`, `SameMultiset`, and `windowVals` -/
 
+/-- Any well-formed slot read with visibility view `≥ latestTs` uniquely returns `latestVal`. -/
 theorem SlotHist.canRead_ge_latest_unique {α : Type} {h : SlotHist α} (hwf : h.WellFormed)
     {viewTs : Nat} (hGe : h.latestTs ≤ viewTs)
     {val : α} (hRead : h.CanRead viewTs val) : val = h.latestVal := by
@@ -112,37 +113,49 @@ end RAWorld
     - T3: Slot history well-formedness & release-acquire visibility dominance
 -/
 structure RAInv {sqG cqG : RingGeom} (w : RAWorld sqG cqG) : Prop where
-  -- T1: SQ cursor ordering & capacity bound
+  /-- Userspace's cached SQ head never leads the shared `sqHead`. -/
   sqCachedLeHead   : w.userCachedSqHead ≤ w.sqHead
+  /-- Kernel `sqHead` never leads its cached `sqTail`. -/
   sqHeadLeKernel   : w.sqHead ≤ w.kernelCachedSqTail
+  /-- Kernel's cached SQ tail never leads userspace's published `sqPubTail`. -/
   sqKernelLePub    : w.kernelCachedSqTail ≤ w.sqPubTail
+  /-- Published `sqPubTail` never leads userspace's local `userSqTail`. -/
   sqPubLeUser      : w.sqPubTail ≤ w.userSqTail
+  /-- Live SQ span never exceeds `sqG.cap`. -/
   sqBounded        : w.userSqTail ≤ w.userCachedSqHead + sqG.cap
-  -- T1: CQ cursor ordering & capacity bound
+  /-- Kernel's cached CQ head never leads userspace's `cqHead`. -/
   cqCachedLeHead   : w.kernelCachedCqHead ≤ w.cqHead
+  /-- Userspace `cqHead` never leads its cached `cqTail`. -/
   cqHeadLeUser     : w.cqHead ≤ w.userCachedCqTail
+  /-- Userspace's cached CQ tail never leads the kernel's `cqTail`. -/
   cqUserLeTail     : w.userCachedCqTail ≤ w.cqTail
+  /-- Live CQ span never exceeds `cqG.cap`. -/
   cqBounded        : w.cqTail ≤ w.kernelCachedCqHead + cqG.cap
-  -- History well-formedness
+  /-- Every SQ slot history has strictly older timestamps in `older`. -/
   sqHistWf         : ∀ s, (w.sqMem s).WellFormed
+  /-- Every CQ slot history has strictly older timestamps in `older`. -/
   cqHistWf         : ∀ s, (w.cqMem s).WellFormed
-  -- T3: Release-Acquire visibility dominance on live SQ intervals
+  /-- Userspace sees the latest write of every live SQ slot `[sqHead, userSqTail)`. -/
   userSqLive       : ∀ k, w.sqHead ≤ k → k < w.userSqTail →
                        (w.sqMem (sqG.slot (UInt32.ofNat k))).latestTs ≤
                          w.userSqView (sqG.slot (UInt32.ofNat k))
+  /-- Released `sqTailRelView` dominates every published live SQ slot `[sqHead, sqPubTail)`. -/
   sqTailRelLive    : ∀ k, w.sqHead ≤ k → k < w.sqPubTail →
                        (w.sqMem (sqG.slot (UInt32.ofNat k))).latestTs ≤
                          w.sqTailRelView (sqG.slot (UInt32.ofNat k))
+  /-- Kernel's `kernelSqView` dominates every acquired SQ slot `[sqHead, kernelCachedSqTail)`. -/
   kernelSqLive     : ∀ k, w.sqHead ≤ k → k < w.kernelCachedSqTail →
                        (w.sqMem (sqG.slot (UInt32.ofNat k))).latestTs ≤
                          w.kernelSqView (sqG.slot (UInt32.ofNat k))
-  -- T3: Release-Acquire visibility dominance on live CQ intervals
+  /-- Kernel sees the latest write of every live CQ slot `[cqHead, cqTail)`. -/
   kernelCqLive     : ∀ j, w.cqHead ≤ j → j < w.cqTail →
                        (w.cqMem (cqG.slot (UInt32.ofNat j))).latestTs ≤
                          w.kernelCqView (cqG.slot (UInt32.ofNat j))
+  /-- Released `cqTailRelView` dominates every live CQ slot `[cqHead, cqTail)`. -/
   cqTailRelLive    : ∀ j, w.cqHead ≤ j → j < w.cqTail →
                        (w.cqMem (cqG.slot (UInt32.ofNat j))).latestTs ≤
                          w.cqTailRelView (cqG.slot (UInt32.ofNat j))
+  /-- Userspace's `userCqView` dominates every acquired CQ slot `[cqHead, userCachedCqTail)`. -/
   userCqLive       : ∀ j, w.cqHead ≤ j → j < w.userCachedCqTail →
                        (w.cqMem (cqG.slot (UInt32.ofNat j))).latestTs ≤
                          w.userCqView (cqG.slot (UInt32.ofNat j))
@@ -402,6 +415,7 @@ theorem RAStep.preserves_inv {sqG cqG : RingGeom} {w w' : RAWorld sqG cqG} {e : 
     · intro j h1 h2; exact hInv.cqTailRelLive j (by omega) h2
     · intro j h1 h2; exact hInv.userCqLive j (by omega) h2
 
+/-- Every state reachable from `RAWorld.init` satisfies the master invariant `RAInv`. -/
 theorem RAReach.inv {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
     (hReach : RAReach (RAWorld.init sqG cqG) w) : RAInv w := by
   induction hReach with
@@ -525,9 +539,13 @@ theorem T3_user_reap_exact_cqe {sqG cqG : RingGeom} {w : RAWorld sqG cqG}
 
 /-- Forward simulation relation connecting weak-memory ring state `w` to idealized `abs`. -/
 structure SimRel {sqG cqG : RingGeom} (w : RAWorld sqG cqG) (abs : AbstractState) : Prop where
+  /-- Submitted token logs match identically. -/
   submittedEq  : w.submitted = abs.submitted
+  /-- Live SQ window plus in-kernel ops match `abs.pending` as a multiset. -/
   pendingEq    : AbstractState.SameMultiset (w.sqWindow ++ w.inKernel) abs.pending
+  /-- Live CQ window plus `IORING_FEAT_NODROP` overflow match `abs.completed` as a multiset. -/
   completedEq  : AbstractState.SameMultiset (w.cqWindow ++ w.overflow) abs.completed
+  /-- Reaped CQE logs match identically. -/
   reapedEq     : w.reaped = abs.reaped
 
 theorem SimRel.init (sqG cqG : RingGeom) :

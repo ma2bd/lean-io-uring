@@ -23,8 +23,11 @@ namespace Uring.Spec
 
 /-- Timestamped write history for a single shared ring slot (head is always latest write). -/
 structure SlotHist (α : Type) where
+  /-- Monotonic timestamp of the most recent non-atomic write to this slot. -/
   latestTs  : Nat
+  /-- Value written by the most recent non-atomic write to this slot. -/
   latestVal : α
+  /-- Previous `(timestamp, value)` writes that stale readers may still observe under weak memory. -/
   older     : List (Nat × α) := []
   deriving Repr
 
@@ -115,33 +118,51 @@ end SlotView
 
 /-- Full shared-memory + userspace + kernel state under Release-Acquire View Semantics. -/
 structure RAWorld (sqGeom cqGeom : RingGeom) where
-  -- Shared atomic indices + their released visibility views
+  /-- Shared atomic `sq_head` cursor published by the kernel (`store_release`). -/
   sqHead             : Nat := 0
+  /-- SQ visibility view released alongside `sqHead`. -/
   sqHeadRelView      : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  /-- Shared atomic `sq_tail` cursor published by userspace (`store_release`). -/
   sqPubTail          : Nat := 0
+  /-- SQ visibility view released alongside `sqPubTail`. -/
   sqTailRelView      : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  /-- Shared atomic `cq_head` cursor published by userspace (`store_release`). -/
   cqHead             : Nat := 0
+  /-- CQ visibility view released alongside `cqHead`. -/
   cqHeadRelView      : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
+  /-- Shared atomic `cq_tail` cursor published by the kernel (`store_release`). -/
   cqTail             : Nat := 0
+  /-- CQ visibility view released alongside `cqTail`. -/
   cqTailRelView      : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
-  -- Userspace-local cursors & views (mirrors RingState in Uring/RingMem.lean)
+  /-- Userspace-local SQ tail (may exceed `sqPubTail` during zero-syscall batching). -/
   userSqTail         : Nat := 0
+  /-- Userspace cached view of kernel `sqHead` (updated via `load_acquire`). -/
   userCachedSqHead   : Nat := 0
+  /-- Userspace cached view of kernel `cqTail` (updated via `load_acquire`). -/
   userCachedCqTail   : Nat := 0
+  /-- Userspace per-slot SQ visibility view. -/
   userSqView         : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  /-- Userspace per-slot CQ visibility view. -/
   userCqView         : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
-  -- Kernel-local cursors, views, in-flight ops, and NODROP overflow queue
+  /-- Kernel cached view of userspace `sqPubTail` (updated via `load_acquire`). -/
   kernelCachedSqTail : Nat := 0
+  /-- Kernel cached view of userspace `cqHead` (updated via `load_acquire`). -/
   kernelCachedCqHead : Nat := 0
+  /-- Kernel per-slot SQ visibility view. -/
   kernelSqView       : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  /-- Kernel per-slot CQ visibility view. -/
   kernelCqView       : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
+  /-- SQEs consumed from the SQ ring and currently executing inside the kernel. -/
   inKernel           : List RawSqe := []
+  /-- Completed CQEs buffered in the kernel's `IORING_FEAT_NODROP` overflow list. -/
   overflow           : List RawCqe := []
-  -- Shared non-atomic ring memory (with write histories)
+  /-- Shared non-atomic SQE ring slots with full write histories. -/
   sqMem              : Fin sqGeom.cap → SlotHist RawSqe := fun _ => SlotHist.init
+  /-- Shared non-atomic CQE ring slots with full write histories. -/
   cqMem              : Fin cqGeom.cap → SlotHist RawCqe := fun _ => SlotHist.init
-  -- Ghost audit trail for exact-once refinement
+  /-- Ghost audit trail of all submitted `user_data` tokens. -/
   submitted          : List UInt64 := []
+  /-- Ghost audit trail of all CQEs reaped by userspace. -/
   reaped             : List RawCqe := []
 
 namespace RAWorld
@@ -167,15 +188,25 @@ end RAWorld
 
 /-- Events of the concurrent User ↔ Kernel SPSC ring transition system. -/
 inductive RAEvent where
+  /-- Userspace performs `load_acquire(sq_head)` to refresh free SQ capacity. -/
   | userLoadSqHead
+  /-- Userspace writes a new SQE into its owned SQ tail slot. -/
   | userWriteSqe (sqe : RawSqe)
+  /-- Userspace publishes local SQEs via `store_release(sq_tail)`. -/
   | userPublishSqTail
+  /-- Kernel performs `load_acquire(sq_tail)` to observe published SQEs. -/
   | kernelLoadSqTail
+  /-- Kernel reads the SQE at `sqHead` and releases the slot via `store_release(sq_head)`. -/
   | kernelConsumeSqe (sqe : RawSqe)
+  /-- Kernel completes an in-flight SQE into a matching CQE (appending to `overflow`). -/
   | kernelExec (sqe : RawSqe) (cqe : RawCqe)
+  /-- Kernel performs `load_acquire(cq_head)` to refresh free CQ capacity. -/
   | kernelLoadCqHead
+  /-- Kernel writes a CQE from `overflow` into `cqTail` and publishes `store_release(cq_tail)`. -/
   | kernelPostCqe (cqe : RawCqe)
+  /-- Userspace performs `load_acquire(cq_tail)` to observe newly posted CQEs. -/
   | userLoadCqTail
+  /-- Userspace reads the CQE at `cqHead` and releases the slot via `store_release(cq_head)`. -/
   | userReapCqe (cqe : RawCqe)
   deriving Repr
 
@@ -296,7 +327,9 @@ inductive RAStep {sqG cqG : RingGeom} :
 /-- Reflexive-transitive reachability in the weak-memory SPSC ring LTS. -/
 inductive RAReach {sqG cqG : RingGeom} :
     RAWorld sqG cqG → RAWorld sqG cqG → Prop where
+  /-- Zero-step reachability (reflexivity). -/
   | refl (w : RAWorld sqG cqG) : RAReach w w
+  /-- Append one `RAStep` transition to a reachable trace. -/
   | step {w₁ w₂ w₃ : RAWorld sqG cqG} {e : RAEvent} :
       RAReach w₁ w₂ → RAStep w₂ e w₃ → RAReach w₁ w₃
 

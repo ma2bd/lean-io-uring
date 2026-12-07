@@ -14,29 +14,43 @@ namespace Uring
 
 /-- Minimal primitive interface over a pair of shared-memory SQ/CQ rings. -/
 class RingMem (m : Type → Type) where
+  /-- Power-of-two geometry of the Submission Queue. -/
   sqGeom             : m RingGeom
+  /-- Power-of-two geometry of the Completion Queue. -/
   cqGeom             : m RingGeom
-  -- Atomic SPSC index synchronization (C11 acquire/release)
+  /-- Atomic acquire load of the kernel-updated `sq_head` cursor. -/
   loadSqHeadAcquire  : m UInt32
+  /-- Atomic release store publishing userspace's `sq_tail` to the kernel. -/
   storeSqTailRelease : UInt32 → m Unit
+  /-- Atomic acquire load of `sq_flags` (`IORING_SQ_CQ_OVERFLOW`, `IORING_SQ_NEED_WAKEUP`). -/
   loadSqFlagsAcquire : m UInt32
+  /-- Atomic acquire load of the kernel-updated `cq_tail` cursor. -/
   loadCqTailAcquire  : m UInt32
+  /-- Atomic release store publishing userspace's `cq_head` to the kernel. -/
   storeCqHeadRelease : UInt32 → m Unit
-  -- Non-atomic ring slot accesses (caller must own the slot per SPSC invariants)
+  /-- Non-atomic write of a 64-byte SQE into the user-owned SQ slot at `idx &&& sqMask`. -/
   writeSqe           : UInt32 → RawSqe → m Unit
+  /-- Non-atomic read of a 16-byte CQE from the user-owned CQ slot at `idx &&& cqMask`. -/
   readCqe            : UInt32 → m RawCqe
-  -- Kernel submit/wait notification
+  /-- Invoke `io_uring_enter(toSubmit, minComplete, flags)` to submit SQEs and/or wait for CQEs. -/
   enter              : (toSubmit minComplete flags : UInt32) → m (Except String UInt32)
 
 /-- Userspace-local cached view of ring cursors and unsubmitted SQE count. -/
 structure RingState where
+  /-- Power-of-two Submission Queue geometry. -/
   sqGeom    : RingGeom
+  /-- Power-of-two Completion Queue geometry. -/
   cqGeom    : RingGeom
-  sqHead    : UInt32 := 0  -- cached kernel SQ head (may lag behind real sq_head)
-  sqTail    : UInt32 := 0  -- userspace local SQ tail (next free slot to write)
-  sqPubTail : UInt32 := 0  -- last SQ tail published to kernel via store_release
-  cqHead    : UInt32 := 0  -- userspace CQ head (next CQE to read)
-  cqTail    : UInt32 := 0  -- cached kernel CQ tail (may lag behind real cq_tail)
+  /-- Cached kernel SQ head (may lag behind the shared `sq_head`). -/
+  sqHead    : UInt32 := 0
+  /-- Userspace local SQ tail (next free SQ slot to prepare). -/
+  sqTail    : UInt32 := 0
+  /-- Last SQ tail published to the kernel via `storeSqTailRelease`. -/
+  sqPubTail : UInt32 := 0
+  /-- Userspace CQ head (next unread CQE slot). -/
+  cqHead    : UInt32 := 0
+  /-- Cached kernel CQ tail (may lag behind the shared `cq_tail`). -/
+  cqTail    : UInt32 := 0
   deriving Repr
 
 namespace RingState

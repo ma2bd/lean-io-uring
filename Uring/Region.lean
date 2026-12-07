@@ -22,14 +22,19 @@ namespace Uring
 
 /-- Lifecycle ownership state of a single pinned buffer slot. -/
 inductive BufState where
+  /-- Slot is idle on the free list and unallocated. -/
   | free
+  /-- Slot is exclusively owned by userspace (safe for `readBytes`/`writeBytes`). -/
   | userOwned
+  /-- Slot is loaned to the Linux kernel for in-flight DMA under token `tok`. -/
   | kernelInFlight (tok : UInt64)
+  /-- Cancellation requested for `tok`, but slot remains kernel-owned until its CQE drains. -/
   | cancelling (tok : UInt64)
   deriving Repr, DecidableEq
 
 /-- Typed handle identifying a slot in a `RegionPool`. -/
 structure SlotId where
+  /-- Zero-based slot index inside the arena (`< slotCount`). -/
   idx : UInt32
   deriving Repr, DecidableEq, Inhabited
 
@@ -37,10 +42,15 @@ def SlotId.toBufIndex (s : SlotId) : UInt16 := s.idx.toUInt16
 
 /-- Pure ownership tracker for a `slotCount × slotSize` buffer pool (works in tests & proofs). -/
 structure RegionState where
+  /-- Total number of fixed-size slots in the slab. -/
   slotCount  : Nat
+  /-- Byte size of each page-aligned buffer slot. -/
   slotSize   : UInt32
+  /-- Per-slot ownership state array (`size = slotCount`). -/
   states     : Array BufState
+  /-- Stack of currently free slot indices available for `alloc`. -/
   freeList   : List UInt32
+  /-- True once registered with the kernel via `IORING_REGISTER_BUFFERS`. -/
   registered : Bool := false
   deriving Repr
 
@@ -143,7 +153,9 @@ end RegionState
 
 /-- Runtime pinned buffer pool pairing a `RawRegion` arena with `RegionState` ownership tracking. -/
 structure RegionPool where
+  /-- Backing page-aligned pinned C memory arena (`RawRegion`). -/
   raw   : RawRegion
+  /-- Pure ownership state machine tracking every slot's lifecycle. -/
   state : RegionState
 
 namespace RegionPool

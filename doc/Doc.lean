@@ -52,10 +52,11 @@ single monadic boundary (`RingMem`):
 
   100% pure Lean 4 (zero Mathlib, zero external SMT solvers). Models the two-ring User/Kernel
   protocol under non-SC Release-Acquire view semantics, proves a negative counterexample showing
-  why `relaxed` stores break visibility, proves theorems *T1–T5* (32-bit wrap-around safety,
-  disjoint slot ownership, release-acquire visibility, exact-once submission conservation, and
-  pinned buffer cancellation / generational ABA safety), and bridges the executable `RingState`
-  directly to the weak-memory LTS.
+  why `relaxed` stores break visibility, proves theorems *T1–T9* (32-bit wrap-around safety,
+  disjoint slot ownership, release-acquire visibility, exact-once submission conservation,
+  pinned buffer cancellation / slot partition conservation / generational ABA rejection, bounded
+  drain liveness, 1-to-many multishot `IORING_CQE_F_MORE` streams, and linked SQE `-ECANCELED`
+  cascades), and bridges both `RingState` and `CoreEngine` directly to the weak-memory LTS.
 
 # What the build enforces
 

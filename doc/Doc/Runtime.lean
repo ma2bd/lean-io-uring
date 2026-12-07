@@ -45,6 +45,10 @@ Runnable fibers enqueue SQEs without issuing syscalls; once the ready queue drai
 
 {docstring UringM.submitChecked}
 
+{docstring UringM.sleepMs}
+
+{docstring UringM.submitWithTimeout}
+
 # Structured concurrency (`Switch`)
 
 `Switch` ties the lifetime of forked child fibers, in-flight SQEs, and attached file/socket
@@ -75,6 +79,10 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 
 {docstring File.openWrite}
 
+{docstring File.openReadAsync}
+
+{docstring File.openWriteAsync}
+
 {docstring File.readFixedAt}
 
 {docstring File.writeFixedAt}
@@ -82,6 +90,14 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 {docstring Socket}
 
 {docstring Listener}
+
+{docstring Listener.acceptMultishot}
+
+{docstring BufRing}
+
+{docstring BufRing.create}
+
+{docstring BufRing.recvFrom}
 
 {docstring Flow.Source}
 

@@ -11,22 +11,35 @@ namespace Uring
 
 /-- Kernel completion scheduling order for adversarial testing. -/
 inductive SimOrder where
-  | fifo    -- complete in submission order
-  | lifo    -- complete in reverse order (adversarial reordering)
+  /-- Complete submitted SQEs in FIFO submission order. -/
+  | fifo
+  /-- Complete submitted SQEs in reverse LIFO order (adversarial reordering). -/
+  | lifo
   deriving Repr, BEq
 
 /-- Pure state of the simulated kernel + shared SQ/CQ rings. -/
 structure SimWorld where
+  /-- Submission Queue power-of-two geometry. -/
   sqGeom    : RingGeom
+  /-- Completion Queue power-of-two geometry. -/
   cqGeom    : RingGeom
+  /-- Kernel-owned SQ head cursor. -/
   sqHead    : UInt32 := 0
+  /-- Userspace-published SQ tail cursor. -/
   sqTail    : UInt32 := 0
+  /-- Shared `sq_flags` word (`IORING_SQ_CQ_OVERFLOW`). -/
   sqFlags   : UInt32 := 0
+  /-- Userspace-published CQ head cursor. -/
   cqHead    : UInt32 := 0
+  /-- Kernel-published CQ tail cursor. -/
   cqTail    : UInt32 := 0
+  /-- Backing array of SQE ring slots. -/
   sqes      : Array RawSqe
+  /-- Backing array of CQE ring slots. -/
   cqes      : Array RawCqe
-  overflow  : List RawCqe := []   -- models IORING_FEAT_NODROP kernel overflow queue
+  /-- Kernel overflow queue modeling `IORING_FEAT_NODROP`. -/
+  overflow  : List RawCqe := []
+  /-- Completion ordering policy (`fifo` or adversarial `lifo`). -/
   order     : SimOrder := .fifo
   deriving Repr
 

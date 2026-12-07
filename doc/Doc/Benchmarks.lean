@@ -50,27 +50,24 @@ isolating genuine asynchronous I/O pipelining:
 * *Lean blocking `IO.FS`*: `3,084` blocking I/O syscalls (`1,035` `read` + `2,049` `write`)
 * *`lean-io-uring` (`QD=64`)*: `45` `io_uring_enter` syscalls — a *68.5× reduction* in I/O syscalls
 
-## Small-file workload (`1,000 × 8 KiB` files): a post-POSIX finding
+## Small-file workload (`1,000 × 8 KiB` files): a post-POSIX finding (M3 → M5)
 
-* *Lean blocking `IO.FS`*: `11.4 ms` (`684.0 MiB/s`)
-* *`lean-io-uring` (`QD=32`)*: `17.1 ms` (`456.2 MiB/s`)
+* *Lean blocking `IO.FS`*: `11.4 ms` (`684.0 MiB/s`, `2,000` synchronous `openat` syscalls)
+* *`lean-io-uring` M3 (`QD=32`, synchronous `open()`)*: `17.1 ms` (`456.2 MiB/s`, `2,000` synchronous `openat` syscalls)
+* *`lean-io-uring` M5 (`QD=32`, async `IORING_OP_OPENAT`)*: *`0` user `openat` syscalls* — all `6,000` file operations (`1,000` opens + `1,000` creates + `1,000` reads + `1,000` writes + `2,000` closes) complete in just *`121` `io_uring_enter` syscalls* (`strace -f -c`), directly confirming the thesis of Anil Madhavapeddy's VMIL 2025 keynote: eliminating the POSIX metadata boundary collapses per-file syscall overhead.
 
-Why is blocking `IO.FS` faster here? Because `File.openRead` and `File.openWrite` currently issue
-synchronous POSIX `open()` calls (`2,000` synchronous `openat` syscalls for 1,000 tiny files in
-hot page cache), while each file needs only a single 8 KiB read and write. Eliminating that
-remaining POSIX boundary by submitting `IORING_OP_OPENAT` through the ring directly illustrates
-the thesis of Anil Madhavapeddy's VMIL 2025 keynote: partial POSIX/ring hybrids still pay the
-per-syscall cost on metadata-heavy paths.
+# Demo 2: `http_echo` — Single-domain & multi-core `SO_REUSEPORT` HTTP/1.1 server
 
-# Demo 2: `http_echo` — Single-domain async HTTP/1.1 keep-alive server
-
-`examples/HttpEcho.lean` drives `IORING_OP_ACCEPT`, `IORING_OP_RECV`, `IORING_OP_SEND`, and
-`IORING_OP_CLOSE` on a single-threaded `Reactor` (`entries=512`, `slots=512`, zero mutexes). Each
-connection fiber checks out one pinned `RegionPool` slot, preloads the HTTP/1.1 response once into
-the upper half of the slot, and serves keep-alive requests with zero per-request heap copies via
+`examples/HttpEcho.lean` drives `IORING_OP_ACCEPT` (single-shot or `--multishot` via
+`IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE`), `IORING_OP_RECV`, `IORING_OP_SEND`, and
+`IORING_OP_CLOSE` on one independent SPSC `Reactor` per worker thread (zero shared ring state,
+zero mutexes, Linux `SO_REUSEPORT` kernel load-balancing with `--workers=N`). Each connection
+fiber checks out one pinned `RegionPool` slot, preloads the HTTP/1.1 response once into the upper
+half of the slot, and serves keep-alive requests with zero per-request heap copies via
 `Socket.sendSlotRangeAll`.
 
-Benchmarked with `wrk` (`2` load threads, `5s` runs, zero socket errors):
+Benchmarked with `wrk` (`5s` runs, zero socket errors):
 
-* *32 concurrent connections*: *`115,833 req/s`* (`590,706` requests in `5.10s`), median latency `263 µs`, *p99 `324 µs`*
-* *128 concurrent connections*: *`108,698 req/s`* (`543,576` requests in `5.00s`), median latency `1.16 ms`, *p99 `1.30 ms`*
+* *Single worker (`--workers=1`), 32 connections (`wrk -t2 -c32`)*: *`115,833 req/s`* (`590,706` requests in `5.10s`), median latency `263 µs`, *p99 `324 µs`*
+* *Single worker (`--workers=1`), 128 connections (`wrk -t2 -c128`)*: *`108,698 req/s`* (`543,576` requests in `5.00s`), median latency `1.16 ms`, *p99 `1.30 ms`*
+* *4 workers (`--workers=4 --multishot --slots=256`), 128 connections (`wrk -t4 -c128`)*: *`493,136 req/s`* (`2,422,585` requests in `4.91s`), median latency *`258 µs`*, *p99 `384 µs`* — *4.54× throughput scaling* across 4 independent SPSC rings with zero cross-core lock contention.

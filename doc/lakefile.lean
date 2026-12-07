@@ -18,7 +18,8 @@ require «lean-io-uring» from ".."
 package doc where
   leanOptions := #[
     ⟨`pp.rawOnError, true⟩,
-    ⟨`weak.verso.docstring.allowMissing, true⟩,
+    ⟨`weak.warningAsError, true⟩,
+    ⟨`weak.verso.docstring.allowMissing, false⟩,
     ⟨`weak.verso.docstring.showPropDefs, true⟩,
     ⟨`weak.verso.docstring.showTypeDefs, true⟩
   ]

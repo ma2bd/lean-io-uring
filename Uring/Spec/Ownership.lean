@@ -285,12 +285,15 @@ theorem T7_reclaim_decreases_inFlightCount {rs rs' : RegionState} {s : SlotId} {
 
 /-- Weak-fairness drain relation: one CQE reclaims one kernel-owned slot via `reclaimFromKernel`. -/
 inductive DrainStep : RegionState → RegionState → Prop where
+  /-- Single CQE reclamation step transitioning one kernel-owned slot to `userOwned`. -/
   | reclaim {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
       (hRec : rs.reclaimFromKernel s tok = .ok rs') : DrainStep rs rs'
 
 /-- Multi-step drain reachability with explicit step count `n`. -/
 inductive DrainSteps : Nat → RegionState → RegionState → Prop where
+  /-- Zero drain steps (already at target state). -/
   | zero (rs : RegionState) : DrainSteps 0 rs rs
+  /-- Prepend one `DrainStep` before an `n`-step drain sequence. -/
   | succ {n : Nat} {r₁ r₂ r₃ : RegionState} :
       DrainStep r₁ r₂ → DrainSteps n r₂ r₃ → DrainSteps (n + 1) r₁ r₃
 

@@ -3,6 +3,9 @@ open System Lake DSL
 
 package «lean-io-uring» where
   version := v!"0.1.0"
+  leanOptions := #[
+    ⟨`weak.warningAsError, true⟩
+  ]
 
 lean_lib «Uring» where
   -- Precompile modules only if needed; default native compilation links extern_lib

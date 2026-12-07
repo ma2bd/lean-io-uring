@@ -11,10 +11,14 @@ namespace Uring.Spec
 
 /-- Idealized abstract state of all submitted, in-flight, completed, and reaped ops. -/
 structure AbstractState where
-  submitted : List UInt64 := []   -- all tokens ever submitted (oldest first)
-  pending   : List RawSqe := []   -- submitted, not yet completed by kernel
-  completed : List RawCqe := []   -- completed by kernel, not yet reaped by user
-  reaped    : List RawCqe := []   -- reaped by user
+  /-- Ghost audit list of all submitted `user_data` tokens. -/
+  submitted : List UInt64 := []
+  /-- Operations submitted by userspace and not yet executed by the kernel. -/
+  pending   : List RawSqe := []
+  /-- Operations completed by the kernel and not yet reaped by userspace. -/
+  completed : List RawCqe := []
+  /-- Operations reaped by userspace. -/
+  reaped    : List RawCqe := []
   deriving Repr
 
 namespace AbstractState
@@ -44,7 +48,9 @@ theorem SameMultiset.trans {α : Type} [DecidableEq α] {xs ys zs : List α}
     2. The multiset of `(pending ⊎ completed ⊎ reaped)` tokens equals `submitted`.
     Together, these guarantee no submission is ever lost, duplicated, or fabricated. -/
 structure Conserved (s : AbstractState) : Prop where
+  /-- Every submitted `user_data` token is globally unique (no duplicate submissions). -/
   submittedNodup : s.submitted.Nodup
+  /-- Multiset conservation: `(pending ⊎ completed ⊎ reaped)` tokens equal `submitted`. -/
   tokenConservation : SameMultiset s.allTokens s.submitted
 
 theorem Conserved.empty : Conserved AbstractState.empty where
@@ -55,13 +61,17 @@ end AbstractState
 
 /-- Abstract observable events of an asynchronous I/O engine. -/
 inductive AbstractEvent where
+  /-- Userspace submits a fresh SQE. -/
   | submit (sqe : RawSqe)
+  /-- Kernel executes a pending SQE into a matching CQE. -/
   | kernelExec (sqe : RawSqe) (cqe : RawCqe)
+  /-- Userspace reaps a completed CQE. -/
   | reap (cqe : RawCqe)
   deriving Repr
 
 /-- Idealized single-step transition relation (permits arbitrary completion reordering). -/
 inductive AbstractStep : AbstractState → AbstractEvent → AbstractState → Prop where
+  /-- Submit a fresh SQE whose token has never been submitted before. -/
   | submit {s : AbstractState} {sqe : RawSqe}
       (hFresh : sqe.userData ∉ s.submitted) :
       AbstractStep s (.submit sqe) {
@@ -69,6 +79,7 @@ inductive AbstractStep : AbstractState → AbstractEvent → AbstractState → P
         submitted := sqe.userData :: s.submitted
         pending   := sqe :: s.pending
       }
+  /-- Non-deterministically pick any pending SQE and complete it into a matching CQE. -/
   | kernelExec {s : AbstractState} {pre post : List RawSqe} {sqe : RawSqe} {cqe : RawCqe}
       (hPending : s.pending = pre ++ sqe :: post)
       (hMatch   : cqe.userData = sqe.userData) :
@@ -77,6 +88,7 @@ inductive AbstractStep : AbstractState → AbstractEvent → AbstractState → P
         pending   := pre ++ post
         completed := cqe :: s.completed
       }
+  /-- Non-deterministically reap any completed CQE into the reaped log. -/
   | reap {s : AbstractState} {pre post : List RawCqe} {cqe : RawCqe}
       (hComp : s.completed = pre ++ cqe :: post) :
       AbstractStep s (.reap cqe) {
@@ -87,7 +99,9 @@ inductive AbstractStep : AbstractState → AbstractEvent → AbstractState → P
 
 /-- Reflexive-transitive closure of `AbstractStep`. -/
 inductive AbstractReach : AbstractState → AbstractState → Prop where
+  /-- Zero-step reachability (reflexivity). -/
   | refl (s : AbstractState) : AbstractReach s s
+  /-- Append one `AbstractStep` transition to a reachable trace. -/
   | step {s₁ s₂ s₃ : AbstractState} {e : AbstractEvent} :
       AbstractReach s₁ s₂ → AbstractStep s₂ e s₃ → AbstractReach s₁ s₃
 

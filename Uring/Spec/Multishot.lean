@@ -33,9 +33,13 @@ structure ShotCqe where
 
 /-- Abstract state tracking active 1-shot & multishot tokens, emitted CQEs, and retired tokens. -/
 structure MultishotState where
+  /-- All unique `user_data` tokens ever submitted. -/
   submitted : List UInt64 := []
+  /-- Currently active `(token, kind)` operations eligible to emit CQEs. -/
   active    : List (UInt64 × ShotKind) := []
+  /-- Complete history of emitted intermediate (`hasMore = true`) and final (`hasMore = false`) CQEs. -/
   emitted   : List ShotCqe := []
+  /-- Tokens retired after emitting their final (`hasMore = false`) CQE. -/
   retired   : List UInt64 := []
   deriving Repr
 

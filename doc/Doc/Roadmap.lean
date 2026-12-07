@@ -10,8 +10,8 @@ set_option pp.rawOnError true
 shortTitle := "Roadmap"
 %%%
 
-All five planned milestones (`M0`–`M4b`) are complete, verified on Linux `7.0.0` (`aarch64`),
-and audited with zero `sorry`s and zero warnings.
+All milestones (`M0`–`M8`) are complete, verified on Linux `7.0.0` (`aarch64`),
+and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
 
 # Completed milestones
 
@@ -49,21 +49,42 @@ and audited with zero `sorry`s and zero warnings.
   `5.58 GiB/s` `O_DIRECT` (7.5× over QD=1, 80% of C `liburing`, 68.5× fewer syscalls) and
   `115.8k req/s` (`p99 = 324 µs`) on `wrk`.
 
-: *M4b — Executable Bridge & T5 (Buffer Ownership and Cancellation Safety)*
+: *M4b — Executable Bridge & T5* (`94618e3`)
 
   Proved *T5a–T5f* (`Ownership.lean`) directly against `RegionState` and `InFlightTable` (DMA
   race exclusion, cancellation drain preservation, exact-token reclamation, safe teardown gate,
   and generational ABA rejection) and proved executable refinement (`ExecBridge.lean`) directly
-  on `RingState.init`, `RingState.tryPushSqe`, and `RingState.tryPopCqe`—closing the gap between
-  the weak-memory specification and the executable Lean ring engine.
+  on `RingState.init`, `RingState.tryPushSqe`, and `RingState.tryPopCqe`.
 
-# Future research directions
+: *M5 — Post-POSIX Metadata, Fixed Files, and Linked Timeouts* (`5d3aa1a`)
 
-* *Metadata-free post-POSIX file I/O:* Add `IORING_OP_OPENAT` and `IORING_REGISTER_FILES`
-  (fixed file descriptor tables) to eliminate the remaining synchronous `open()` bottleneck seen
-  in the M3 1,000-small-file benchmark.
-* *Multishot operations & registered buffer rings:* Support `IORING_OP_ACCEPT` multishot and
-  kernel-managed provided buffer rings (`IORING_REGISTER_PBUF_RING`) to push single-core HTTP
-  throughput even further.
-* *Thread-per-core scaling:* Multi-domain `SO_REUSEPORT` reactor pool (one independent SPSC
-  `io_uring` per core, zero shared ring state).
+  Added `IORING_OP_OPENAT` (`File.openReadAsync` / `openWriteAsync`), `IORING_REGISTER_FILES` +
+  `IOSQE_FIXED_FILE`, `IORING_OP_TIMEOUT` (`UringM.sleepMs`), and `IOSQE_IO_LINK` +
+  `IORING_OP_LINK_TIMEOUT` (`UringM.submitWithTimeout`). Eliminated all `2,000` user `openat`
+  syscalls on the 1,000-file `urcp --many` benchmark (6,000 file ops in 121 `io_uring_enter`s).
+
+: *M6 — Multishot Accept, Provided Buffer Rings, `SQPOLL`, & Multi-Core `SO_REUSEPORT`* (`9e755b5`)
+
+  Added `IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE` (`InFlightTable.peek`,
+  `Listener.acceptMultishot`), kernel-managed provided buffer rings (`IORING_REGISTER_PBUF_RING` +
+  `IOSQE_BUFFER_SELECT`, `BufRing`), `IORING_SETUP_SQPOLL` (`IORING_SQ_NEED_WAKEUP`), and
+  thread-per-core `SO_REUSEPORT` scaling (`--workers=4 --multishot` reached `493,136 req/s`,
+  `p50 = 258 µs`, `p99 = 384 µs`).
+
+: *M7 — Deepened Verification (`T5g`, `T7`, `T8`, `T9`, & `CoreEngine` Refinement)* (`6c33fb5`)
+
+  Proved global slot partition conservation (`T5g`), bounded drain termination (`T7`), 1-to-many
+  multishot `IORING_CQE_F_MORE` stream safety (`T8a`/`T8b`), linked SQE `-ECANCELED` cascades
+  (`T9a`/`T9b`), executable `RingState.submitAndWait` refinement, and coupled `CoreEngine`
+  (`submitOp`/`flush`/`reapOne`) refinement.
+
+: *M8 — Zero-Warning Build & Verso Manual Hygiene*
+
+  Enforced `weak.warningAsError = true` across the root package and sibling `doc/` package and
+  `weak.verso.docstring.allowMissing = false` in Verso so every referenced declaration, structure
+  field, and constructor has verified live documentation.
+
+# Next milestone
+
+* *M9 — Continuous Integration & GitHub Pages:* Automated Linux `io_uring` test suite,
+  `c/abi_check.c`, `Audit.lean` axiom check, and Verso HTML manual deployment via GitHub Actions.
