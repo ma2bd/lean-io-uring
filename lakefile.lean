@@ -22,3 +22,11 @@ extern_lib liburing_shim pkg := do
 @[default_target]
 lean_exe uring_m0_test where
   root := `Main
+
+lean_exe urcp where
+  srcDir := "examples"
+  root := `Urcp
+
+lean_exe http_echo where
+  srcDir := "examples"
+  root := `HttpEcho

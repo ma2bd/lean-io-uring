@@ -152,18 +152,23 @@ def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
   let res ← s.sw.submitChecked (.recv s.fd addr maxLen) (some slot)
   return res.toNatClampNeg
 
-/-- Zero-copy `IORING_OP_SEND` of `[0, len)` from a pinned `SlotId`, handling short writes. -/
-def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit := do
+/-- Zero-copy `IORING_OP_SEND` of `[offset, offset + len)` from a pinned `SlotId`, handling short writes. -/
+def sendSlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM Unit := do
   let r ← UringM.getReactor
   let baseAddr ← r.slotAddr slot
   let mut sent : UInt32 := 0
   while sent < len do
     let rem := len - sent
-    let res ← s.sw.submitChecked (.send s.fd (baseAddr + sent.toUInt64) rem) (some slot)
+    let res ← s.sw.submitChecked
+      (.send s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem) (some slot)
     let n := res.toNatClampNeg.toUInt32
     if n == 0 then
-      throw (IO.userError "Socket.sendSlotAll: peer closed connection mid-write")
+      throw (IO.userError "Socket.sendSlotRangeAll: peer closed connection mid-write")
     sent := sent + n
+
+/-- Zero-copy `IORING_OP_SEND` of `[0, len)` from a pinned `SlotId`, handling short writes. -/
+def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit :=
+  s.sendSlotRangeAll slot 0 len
 
 /-- High-level `recv` returning a `ByteArray` (empty `ByteArray` on EOF). -/
 def recv (s : Socket) (maxLen : UInt32 := 4096) : UringM ByteArray :=

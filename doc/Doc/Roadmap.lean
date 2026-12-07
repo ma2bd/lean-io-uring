@@ -33,20 +33,22 @@ This chapter tracks progress across the project's five milestones.
   `read`, `write`, `readFixed`, `writeFixed`, `accept`, `recv`, `send`, `close`, and
   `asyncCancel`.
 
-: *M2 — Runtime and Eio-inspired High-Level API*
+: *M2 — Runtime and Eio-inspired High-Level API* (`c27890c`)
 
   Single-domain cooperative fiber reactor (`Reactor` / `UringM`), structured concurrency and
   deterministic drain scopes (`Switch`), capability-typed handles (`File`, `Socket`, `Listener`),
   `Flow.Source` / `Flow.Sink` / zero-copy `Flow.copy` / pipelined `Flow.copyFileParallel`, and
   the `AsyncRing` (`IO.Promise` / `Task` + `eventfd`) bridge.
 
-# Upcoming milestones
-
 : *M3 — Demos and Benchmarks*
 
-  Parallel pipelined file copy (`urcp`) and async HTTP/1.1 echo server, benchmarked against naive
-  blocking Lean `IO.FS`, Lean's `libuv`-backed `Std.Internal.IO.Async`, and reference C `liburing`
-  across queue depths 1–256 (`strace -c`, throughput, and tail latency).
+  Standalone `urcp` parallel file copy CLI (`examples/Urcp.lean`), single-domain async HTTP/1.1
+  keep-alive server (`examples/HttpEcho.lean`), C `liburing` ceiling reference (`bench/urcp_c.c`),
+  and reproducible benchmark harness (`bench/run_benchmarks.sh`): `6.06 GiB/s` buffered /
+  `5.58 GiB/s` `O_DIRECT` (7.5× over QD=1, 80% of C `liburing`, 68.5× fewer syscalls) and
+  `115.8k req/s` (`p99 = 324 µs`) on `wrk`.
+
+# Upcoming milestones
 
 : *M4b — Executable Bridge & T5 (Buffer Cancellation Safety)*
 

@@ -16,14 +16,17 @@ every declaration, signature, and docstring straight from the Lean source at bui
 # 1. Verify C ABI offsets, sizes, opcodes, and errno constants against <linux/io_uring.h>
 cc -Wall -Wextra -Werror -std=c11 c/abi_check.c -o /tmp/abi_check && /tmp/abi_check
 
-# 2. Build library, C shim, proofs, and test binary
-lake build
+# 2. Build library, C shim, proofs, tests, and M3 demos
+lake build uring_m0_test urcp http_echo
 
-# 3. Run M0 + M1 simulator and real Linux io_uring integration tests
+# 3. Run M0 + M1 + M2 simulator and real Linux io_uring integration tests
 lake exe uring_m0_test
 
 # 4. Run the axiom audit (zero sorry/unsafe anywhere; Uring.Spec uses only propext/choice/Quot.sound)
 lake env lean Audit.lean
+
+# 5. Run reproducible M3 benchmarks on local ext4 (urcp, O_DIRECT, strace, wrk HTTP echo)
+./bench/run_benchmarks.sh
 ```
 
 ## Verso Manual (`doc/`)
