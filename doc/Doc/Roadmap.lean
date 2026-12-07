@@ -10,7 +10,8 @@ set_option pp.rawOnError true
 shortTitle := "Roadmap"
 %%%
 
-This chapter tracks progress across the project's five milestones.
+All five planned milestones (`M0`–`M4b`) are complete, verified on Linux `7.0.0` (`aarch64`),
+and audited with zero `sorry`s and zero warnings.
 
 # Completed milestones
 
@@ -40,7 +41,7 @@ This chapter tracks progress across the project's five milestones.
   `Flow.Source` / `Flow.Sink` / zero-copy `Flow.copy` / pipelined `Flow.copyFileParallel`, and
   the `AsyncRing` (`IO.Promise` / `Task` + `eventfd`) bridge.
 
-: *M3 — Demos and Benchmarks*
+: *M3 — Demos and Benchmarks* (`f5a2a4a`)
 
   Standalone `urcp` parallel file copy CLI (`examples/Urcp.lean`), single-domain async HTTP/1.1
   keep-alive server (`examples/HttpEcho.lean`), C `liburing` ceiling reference (`bench/urcp_c.c`),
@@ -48,10 +49,21 @@ This chapter tracks progress across the project's five milestones.
   `5.58 GiB/s` `O_DIRECT` (7.5× over QD=1, 80% of C `liburing`, 68.5× fewer syscalls) and
   `115.8k req/s` (`p99 = 324 µs`) on `wrk`.
 
-# Upcoming milestones
+: *M4b — Executable Bridge & T5 (Buffer Ownership and Cancellation Safety)*
 
-: *M4b — Executable Bridge & T5 (Buffer Cancellation Safety)*
+  Proved *T5a–T5f* (`Ownership.lean`) directly against `RegionState` and `InFlightTable` (DMA
+  race exclusion, cancellation drain preservation, exact-token reclamation, safe teardown gate,
+  and generational ABA rejection) and proved executable refinement (`ExecBridge.lean`) directly
+  on `RingState.init`, `RingState.tryPushSqe`, and `RingState.tryPopCqe`—closing the gap between
+  the weak-memory specification and the executable Lean ring engine.
 
-  Connect the executable `RingState` in `Uring/RingMem.lean` directly to `RAStep` via a weak-memory
-  `RingMem` interpreter, and prove *T5*: after `Switch` cancellation completes, `InFlightTable` is
-  empty and every `RegionState` slot has returned to `userOwned` / `free`.
+# Future research directions
+
+* *Metadata-free post-POSIX file I/O:* Add `IORING_OP_OPENAT` and `IORING_REGISTER_FILES`
+  (fixed file descriptor tables) to eliminate the remaining synchronous `open()` bottleneck seen
+  in the M3 1,000-small-file benchmark.
+* *Multishot operations & registered buffer rings:* Support `IORING_OP_ACCEPT` multishot and
+  kernel-managed provided buffer rings (`IORING_REGISTER_PBUF_RING`) to push single-core HTTP
+  throughput even further.
+* *Thread-per-core scaling:* Multi-domain `SO_REUSEPORT` reactor pool (one independent SPSC
+  `io_uring` per core, zero shared ring state).

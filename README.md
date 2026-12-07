@@ -65,6 +65,11 @@ Then open <http://127.0.0.1:8000/>.
 | `Uring/FFI.lean` | Lean FFI bindings (`RawRing`, `RawRegion`, `LinuxRing`) |
 | `Uring/Region.lean` | Pinned fixed-buffer `RegionState` / `RegionPool` ownership state machine |
 | `Uring/Core.lean` | Typed `CoreOp`, generational `InFlightTable` (ABA prevention), `CoreEngine` |
-| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`) and proofs **T1–T4** (`Proofs`) |
+| `Uring/Runtime.lean` | Single-domain SPSC cooperative `Reactor`, `UringM`, structured concurrency `Switch` |
+| `Uring/Flow.lean` | Eio-style `File`, `Socket`, `Listener`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
+| `Uring/Async.lean` | `AsyncRing` multi-threaded `IO.Promise` / `Task` bridge via Linux `eventfd` |
+| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T5** (`Proofs`, `Ownership`), and executable `RingState` refinement (`ExecBridge`) |
+| `examples/` | Standalone demos: `urcp` (parallel file copy) and `http_echo` (async HTTP/1.1 keep-alive server) |
+| `bench/` | Reference C `liburing` ceiling (`urcp_c.c`) and reproducible benchmark harness (`run_benchmarks.sh`) |
 | `Audit.lean` | Axiom checker across all `Uring.*` and `Uring.Spec.*` declarations |
 | `doc/` | Sibling Verso manual package |
