@@ -16,6 +16,7 @@ require verso from git "https://github.com/ma2bd/verso"
 require «lean-io-uring» from ".."
 
 package doc where
+  reservoir := false
   leanOptions := #[
     ⟨`pp.rawOnError, true⟩,
     ⟨`weak.warningAsError, true⟩,

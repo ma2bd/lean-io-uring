@@ -3,7 +3,14 @@ open System Lake DSL
 
 package «lean-io-uring» where
   version := v!"0.1.0"
+  description := "A verified post-POSIX Linux io_uring asynchronous I/O subsystem for Lean 4"
+  keywords := #["io_uring", "async", "io", "linux", "systems", "verification", "concurrency"]
+  homepage := "https://github.com/ma2bd/lean-io-uring"
   license := "MIT OR Apache-2.0"
+  licenseFiles := #["LICENSE-MIT", "LICENSE-APACHE"]
+  readmeFile := "README.md"
+  reservoir := true
+  testDriver := "uring_m0_test"
   leanOptions := #[
     ⟨`weak.warningAsError, true⟩
   ]
