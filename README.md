@@ -16,16 +16,16 @@ every declaration, signature, and docstring straight from the Lean source at bui
 # 1. Verify C ABI offsets, sizes, opcodes, and errno constants against <linux/io_uring.h>
 cc -Wall -Wextra -Werror -std=c11 c/abi_check.c -o /tmp/abi_check && /tmp/abi_check
 
-# 2. Build library, C shim, proofs, tests, and M3 demos
+# 2. Build library, C shim, proofs, tests, and demos (weak.warningAsError = true)
 lake build uring_m0_test urcp http_echo
 
-# 3. Run M0 + M1 + M2 simulator and real Linux io_uring integration tests
+# 3. Run M0 + M1 + M2 + M5 + M6 simulator and real Linux io_uring integration tests
 lake exe uring_m0_test
 
 # 4. Run the axiom audit (zero sorry/unsafe anywhere; Uring.Spec uses only propext/choice/Quot.sound)
 lake env lean Audit.lean
 
-# 5. Run reproducible M3 benchmarks on local ext4 (urcp, O_DIRECT, strace, wrk HTTP echo)
+# 5. Run reproducible benchmarks on local ext4 (urcp, O_DIRECT, strace, wrk HTTP echo)
 ./bench/run_benchmarks.sh
 ```
 
@@ -62,14 +62,15 @@ Then open <http://127.0.0.1:8000/>.
 | `Uring/ABI.lean` | Power-of-two `RingGeom`, opcodes, generational `UserData`, 64B `RawSqe`, 16B `RawCqe` |
 | `Uring/RingMem.lean` | `RingMem` monadic boundary + generic SPSC `RingState` |
 | `Uring/Sim.lean` | Pure kernel simulator (`FIFO`, adversarial `LIFO`, `IORING_FEAT_NODROP` CQ overflow) |
-| `Uring/FFI.lean` | Lean FFI bindings (`RawRing`, `RawRegion`, `LinuxRing`) |
+| `Uring/FFI.lean` | Lean FFI bindings (`RawRing`, `RawRegion`, `RawBufRing`, `LinuxRing`, `IORING_SETUP_SQPOLL`, `SO_REUSEPORT`) |
 | `Uring/Region.lean` | Pinned fixed-buffer `RegionState` / `RegionPool` ownership state machine |
-| `Uring/Core.lean` | Typed `CoreOp`, generational `InFlightTable` (ABA prevention), `CoreEngine` |
-| `Uring/Runtime.lean` | Single-domain SPSC cooperative `Reactor`, `UringM`, structured concurrency `Switch` |
-| `Uring/Flow.lean` | Eio-style `File`, `Socket`, `Listener`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
+| `Uring/Core.lean` | Typed `CoreOp` (incl. `openat`, `timeout`, `linkTimeout`, multishot `accept`, `recvBufRing`), generational `InFlightTable` (`peek` + ABA prevention), `CoreEngine` |
+| `Uring/Runtime.lean` | Single-domain SPSC cooperative `Reactor`, `UringM` (`sleepMs`, `submitWithTimeout`, multishot), structured concurrency `Switch` |
+| `Uring/Flow.lean` | Eio-style `File` (incl. async `openat`), `Socket`, `Listener` (incl. `acceptMultishot`), `BufRing`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
 | `Uring/Async.lean` | `AsyncRing` multi-threaded `IO.Promise` / `Task` bridge via Linux `eventfd` |
-| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T5** (`Proofs`, `Ownership`), and executable `RingState` refinement (`ExecBridge`) |
-| `examples/` | Standalone demos: `urcp` (parallel file copy) and `http_echo` (async HTTP/1.1 keep-alive server) |
+| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T9** (`Proofs`, `Ownership`, `Multishot`), and executable `RingState` + `CoreEngine` refinement (`ExecBridge`) |
+| `examples/` | Standalone demos: `urcp` (parallel file copy + async `openat` `--many`) and `http_echo` (multi-core `SO_REUSEPORT` + `--multishot` HTTP/1.1 server) |
 | `bench/` | Reference C `liburing` ceiling (`urcp_c.c`) and reproducible benchmark harness (`run_benchmarks.sh`) |
 | `Audit.lean` | Axiom checker across all `Uring.*` and `Uring.Spec.*` declarations |
-| `doc/` | Sibling Verso manual package |
+| `doc/` | Sibling Verso manual package (`weak.warningAsError = true`, `allowMissing = false`) |
+| `.github/workflows/ci.yml` | GitHub Actions CI (`abi_check`, Lean build, Linux `io_uring` tests, `Audit.lean`, Verso manual + GitHub Pages deploy) |

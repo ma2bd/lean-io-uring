@@ -10,7 +10,7 @@ set_option pp.rawOnError true
 shortTitle := "Roadmap"
 %%%
 
-All milestones (`M0`–`M8`) are complete, verified on Linux `7.0.0` (`aarch64`),
+All milestones (`M0`–`M9`) are complete, verified on Linux `7.0.0` (`aarch64`),
 and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
 
 # Completed milestones
@@ -78,13 +78,14 @@ and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
   (`T9a`/`T9b`), executable `RingState.submitAndWait` refinement, and coupled `CoreEngine`
   (`submitOp`/`flush`/`reapOne`) refinement.
 
-: *M8 — Zero-Warning Build & Verso Manual Hygiene*
+: *M8 — Zero-Warning Build & Verso Manual Hygiene* (`39d90c3`)
 
   Enforced `weak.warningAsError = true` across the root package and sibling `doc/` package and
   `weak.verso.docstring.allowMissing = false` in Verso so every referenced declaration, structure
   field, and constructor has verified live documentation.
 
-# Next milestone
+: *M9 — Continuous Integration & GitHub Pages*
 
-* *M9 — Continuous Integration & GitHub Pages:* Automated Linux `io_uring` test suite,
-  `c/abi_check.c`, `Audit.lean` axiom check, and Verso HTML manual deployment via GitHub Actions.
+  Added `.github/workflows/ci.yml` automating `c/abi_check.c`, zero-warning Lean builds, the
+  full Linux `io_uring` test suite, `Audit.lean` pure-axiom checking, and Verso HTML manual
+  rendering and deployment to GitHub Pages.

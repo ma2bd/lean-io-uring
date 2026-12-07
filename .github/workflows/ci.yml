@@ -1,0 +1,77 @@
+name: CI
+
+# Checks four invariants on every push and pull request:
+#   1. C ABI pins (`c/abi_check.c`) compile cleanly (`-Wall -Wextra -Werror -std=c11`) and pass
+#      against the runner's `<linux/io_uring.h>`.
+#   2. The Lean development (`uring_m0_test`, `urcp`, `http_echo`) builds with zero warnings
+#      (`weak.warningAsError = true` in `lakefile.lean`) and passes all simulator + Linux io_uring
+#      integration tests (`M0`–`M6`).
+#   3. `Audit.lean` verifies zero `sorryAx`/`Lean.ofReduceBool`/`Lean.trustCompiler` anywhere and
+#      that `Uring.Spec.*` depends on no axiom beyond `propext`, `Classical.choice`, `Quot.sound`.
+#   4. The sibling Verso manual (`doc/`) builds with zero warnings and `allowMissing = false`,
+#      renders `_out/html-multi`, and deploys to GitHub Pages on pushes to `main`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify C ABI offsets and constants against <linux/io_uring.h>
+        run: |
+          cc -Wall -Wextra -Werror -std=c11 c/abi_check.c -o /tmp/abi_check
+          /tmp/abi_check
+
+      - name: Build Lean library, proofs, tests, and demos (zero warnings)
+        uses: leanprover/lean-action@v1
+        with:
+          build-args: uring_m0_test urcp http_echo
+
+      - name: Run simulator and Linux io_uring test suite
+        run: lake exe uring_m0_test
+
+      - name: Run pure-axiom audit
+        run: lake env lean Audit.lean
+
+      - name: Build and render Verso manual (strict docstrings, zero warnings)
+        working-directory: doc
+        run: |
+          lake build
+          rm -rf _out
+          ./.lake/build/bin/doc --output _out
+          test -f _out/html-multi/index.html
+
+      - name: Upload Verso manual for GitHub Pages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: doc/_out/html-multi
+
+  deploy-pages:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Verso manual to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
