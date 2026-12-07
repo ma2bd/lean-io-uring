@@ -180,6 +180,195 @@ theorem T5d_zero_inFlightCount_iff_no_kernel_slots (rs : RegionState) :
     rw [← hEq]
     simp [hAll i hLtArr]
 
+/-- Count of `.free` slots in `rs.states`. -/
+def freeSlotCount (rs : RegionState) : Nat :=
+  (rs.states.toList.filter fun | .free => true | _ => false).length
+
+/-- Count of `.userOwned` slots in `rs.states`. -/
+def userOwnedCount (rs : RegionState) : Nat :=
+  (rs.states.toList.filter fun | .userOwned => true | _ => false).length
+
+private theorem list_bufState_partition (xs : List BufState) :
+    (xs.filter fun | .free => true | _ => false).length +
+    (xs.filter fun | .userOwned => true | _ => false).length +
+    (xs.filter isKernelOwned).length = xs.length := by
+  induction xs with
+  | nil => simp
+  | cons x t ih =>
+    cases x <;> simp [List.filter, isKernelOwned] <;> omega
+
+/--
+  **T5g (Global Slot Partition Conservation):**
+  For every `RegionState`, the three disjoint ownership pools partition the arena exactly:
+  `freeSlotCount rs + userOwnedCount rs + rs.inFlightCount = rs.states.size`.
+-/
+theorem T5g_slot_partition_conservation (rs : RegionState) :
+    freeSlotCount rs + userOwnedCount rs + rs.inFlightCount = rs.states.size := by
+  have hCount : rs.inFlightCount = (rs.states.toList.filter isKernelOwned).length := by
+    unfold RegionState.inFlightCount
+    rw [← Array.foldl_toList]
+    exact (foldl_kernel_count_eq rs.states.toList 0).trans (Nat.zero_add _)
+  unfold freeSlotCount userOwnedCount
+  rw [hCount, list_bufState_partition]
+  exact Array.length_toList
+
+/-- Helper: setting a kernel-owned slot to `.userOwned` strictly decreases `inFlightCount` by 1. -/
+private theorem filter_set_kernel_to_user (xs : List BufState) (i : Nat) (hLt : i < xs.length)
+    (hK : isKernelOwned xs[i] = true) :
+    ((xs.set i .userOwned).filter isKernelOwned).length + 1 =
+      (xs.filter isKernelOwned).length := by
+  induction xs generalizing i with
+  | nil => simp at hLt
+  | cons x t ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem_cons_zero] at hK
+      cases x <;> simp [isKernelOwned] at hK
+      · simp [List.set, List.filter, isKernelOwned]
+      · simp [List.set, List.filter, isKernelOwned]
+    | succ i' =>
+      simp only [List.length_cons] at hLt
+      simp only [List.getElem_cons_succ] at hK
+      have hSub := ih i' (by omega) hK
+      cases x <;> simp [List.set, List.filter, isKernelOwned] <;> omega
+
+/--
+  **T7 (Drain Progress & Termination / Liveness):**
+  Every successful `reclaimFromKernel` strictly decreases `inFlightCount` by 1.
+  Consequently, under weak kernel fairness (every kernel-owned slot eventually yields its
+  matching CQE), draining terminates in at most `rs.inFlightCount` steps at a state with
+  `inFlightCount = 0` and zero kernel-owned slots (`T5d`).
+-/
+theorem T7_reclaim_decreases_inFlightCount {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
+    (hRec : rs.reclaimFromKernel s tok = .ok rs') :
+    rs'.inFlightCount + 1 = rs.inFlightCount := by
+  have hCount : ∀ r : RegionState, r.inFlightCount = (r.states.toList.filter isKernelOwned).length := by
+    intro r
+    unfold RegionState.inFlightCount
+    rw [← Array.foldl_toList]
+    exact (foldl_kernel_count_eq r.states.toList 0).trans (Nat.zero_add _)
+  rw [hCount rs', hCount rs]
+  unfold RegionState.reclaimFromKernel at hRec
+  split at hRec
+  · rename_i hLt
+    have hLtL : s.idx.toNat < rs.states.toList.length := by simpa using hLt
+    cases hEq : rs.states[s.idx.toNat] with
+    | free => simp [hEq] at hRec
+    | userOwned => simp [hEq] at hRec
+    | kernelInFlight t =>
+      simp only [hEq] at hRec
+      by_cases hTok : (t == tok) = true
+      · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
+        subst hRec
+        have hK : isKernelOwned rs.states.toList[s.idx.toNat] = true := by
+          rw [Array.getElem_toList hLt, hEq]; rfl
+        have hSet : (rs.states.set s.idx.toNat .userOwned).toList =
+                    rs.states.toList.set s.idx.toNat .userOwned := Array.toList_set ..
+        dsimp only
+        rw [hSet]
+        exact filter_set_kernel_to_user rs.states.toList s.idx.toNat hLtL hK
+      · simp [hTok] at hRec
+    | cancelling t =>
+      simp only [hEq] at hRec
+      by_cases hTok : (t == tok) = true
+      · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
+        subst hRec
+        have hK : isKernelOwned rs.states.toList[s.idx.toNat] = true := by
+          rw [Array.getElem_toList hLt, hEq]; rfl
+        have hSet : (rs.states.set s.idx.toNat .userOwned).toList =
+                    rs.states.toList.set s.idx.toNat .userOwned := Array.toList_set ..
+        dsimp only
+        rw [hSet]
+        exact filter_set_kernel_to_user rs.states.toList s.idx.toNat hLtL hK
+      · simp [hTok] at hRec
+  · simp at hRec
+
+/-- Weak-fairness drain relation: one CQE reclaims one kernel-owned slot via `reclaimFromKernel`. -/
+inductive DrainStep : RegionState → RegionState → Prop where
+  | reclaim {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
+      (hRec : rs.reclaimFromKernel s tok = .ok rs') : DrainStep rs rs'
+
+/-- Multi-step drain reachability with explicit step count `n`. -/
+inductive DrainSteps : Nat → RegionState → RegionState → Prop where
+  | zero (rs : RegionState) : DrainSteps 0 rs rs
+  | succ {n : Nat} {r₁ r₂ r₃ : RegionState} :
+      DrainStep r₁ r₂ → DrainSteps n r₂ r₃ → DrainSteps (n + 1) r₁ r₃
+
+/--
+  **T7b (Bounded Drain Termination Theorem):**
+  From any `RegionState` `rs` whose slot array fits in `UInt32` (`rs.states.size ≤ UInt32.size`),
+  there exists a finite sequence of exactly `rs.inFlightCount` `DrainStep`s reaching a clean state
+  `rs'` with `rs'.inFlightCount = 0` and zero kernel-owned slots.
+-/
+theorem T7_drain_terminates (rs : RegionState) (hBound : rs.states.size ≤ UInt32.size) :
+    ∃ rs', DrainSteps rs.inFlightCount rs rs' ∧
+      rs'.inFlightCount = 0 ∧
+      ∀ (i : Nat) (h : i < rs'.states.size), isKernelOwned rs'.states[i] = false := by
+  suffices hGen : ∀ n (r : RegionState), r.states.size ≤ UInt32.size → r.inFlightCount = n →
+      ∃ r', DrainSteps n r r' ∧ r'.inFlightCount = 0 by
+    obtain ⟨rs', hSteps, hZero⟩ := hGen rs.inFlightCount rs hBound rfl
+    exact ⟨rs', hSteps, hZero, (T5d_zero_inFlightCount_iff_no_kernel_slots rs').mp hZero⟩
+  intro n
+  induction n with
+  | zero =>
+    intro r _ hZ
+    exact ⟨r, .zero r, hZ⟩
+  | succ n' ih =>
+    intro r hBd hCnt
+    have hPos : r.inFlightCount ≠ 0 := by omega
+    have hEx : ∃ (i : Nat) (h : i < r.states.size), isKernelOwned r.states[i] = true := by
+      have hNotAll := fun hAll => hPos ((T5d_zero_inFlightCount_iff_no_kernel_slots r).mpr hAll)
+      have hDec : (List.range r.states.size).any (fun i =>
+          if h : i < r.states.size then isKernelOwned r.states[i] else false) = true := by
+        cases hB : (List.range r.states.size).any (fun i =>
+            if h : i < r.states.size then isKernelOwned r.states[i] else false)
+        · exfalso
+          apply hNotAll
+          intro i hLt
+          have hMem : i ∈ List.range r.states.size := List.mem_range.mpr hLt
+          have hFalse := List.any_eq_false.mp hB i hMem
+          simpa [hLt] using hFalse
+        · rfl
+      obtain ⟨i, hMem, hTrue⟩ := List.any_eq_true.mp hDec
+      have hLt : i < r.states.size := List.mem_range.mp hMem
+      exact ⟨i, hLt, by simpa [hLt] using hTrue⟩
+    obtain ⟨i, hLt, hK⟩ := hEx
+    let s : SlotId := ⟨UInt32.ofNat i⟩
+    have hIdx : s.idx.toNat = i := by
+      change (UInt32.ofNat i).toNat = i
+      rw [UInt32.toNat_ofNat']
+      exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hLt hBd)
+    have hLtS : s.idx.toNat < r.states.size := by rw [hIdx]; exact hLt
+    cases hEq : r.states[i] with
+    | free => simp [hEq, isKernelOwned] at hK
+    | userOwned => simp [hEq, isKernelOwned] at hK
+    | kernelInFlight tok =>
+      let r2 : RegionState := { r with states := r.states.set s.idx.toNat .userOwned }
+      have hRec : r.reclaimFromKernel s tok = .ok r2 := by
+        unfold RegionState.reclaimFromKernel
+        have hEqS : r.states[s.idx.toNat] = .kernelInFlight tok := by
+          simpa [hIdx] using hEq
+        simp [hLtS, hEqS, r2]
+      have hDec := T7_reclaim_decreases_inFlightCount hRec
+      have hCnt2 : r2.inFlightCount = n' := by omega
+      have hBd2 : r2.states.size ≤ UInt32.size := by
+        simpa [r2] using hBd
+      obtain ⟨r3, hSteps, hZero⟩ := ih r2 hBd2 hCnt2
+      exact ⟨r3, .succ (.reclaim hRec) hSteps, hZero⟩
+    | cancelling tok =>
+      let r2 : RegionState := { r with states := r.states.set s.idx.toNat .userOwned }
+      have hRec : r.reclaimFromKernel s tok = .ok r2 := by
+        unfold RegionState.reclaimFromKernel
+        have hEqS : r.states[s.idx.toNat] = .cancelling tok := by
+          simpa [hIdx] using hEq
+        simp [hLtS, hEqS, r2]
+      have hDec := T7_reclaim_decreases_inFlightCount hRec
+      have hCnt2 : r2.inFlightCount = n' := by omega
+      have hBd2 : r2.states.size ≤ UInt32.size := by
+        simpa [r2] using hBd
+      obtain ⟨r3, hSteps, hZero⟩ := ih r2 hBd2 hCnt2
+      exact ⟨r3, .succ (.reclaim hRec) hSteps, hZero⟩
+
 /-! ### Part B: `InFlightTable` Round-Trip & Generational ABA Rejection (T5e–T5f) -/
 
 /-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the lower 32-bit `slotIdx`. -/
