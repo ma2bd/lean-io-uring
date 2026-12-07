@@ -81,8 +81,11 @@ inductive Opcode where
   | nop
   | readFixed
   | writeFixed
+  | timeout
   | accept
   | asyncCancel
+  | linkTimeout
+  | openat
   | close
   | read
   | write
@@ -94,22 +97,54 @@ def Opcode.toUInt8 : Opcode → UInt8
   | .nop         => 0
   | .readFixed   => 4
   | .writeFixed  => 5
+  | .timeout     => 11
   | .accept      => 13
   | .asyncCancel => 14
+  | .linkTimeout => 15
+  | .openat      => 18
   | .close       => 19
   | .read        => 22
   | .write       => 23
   | .send        => 26
   | .recv        => 27
 
+/- SQE `flags` bits (`IOSQE_*`, checked by `c/abi_check.c`). -/
+namespace SqeFlags
+def none         : UInt8 := 0
+def fixedFile    : UInt8 := 0x01  -- IOSQE_FIXED_FILE
+def ioLink       : UInt8 := 0x04  -- IOSQE_IO_LINK
+def bufferSelect : UInt8 := 0x20  -- IOSQE_BUFFER_SELECT
+end SqeFlags
+
+/- CQE `flags` bits (`IORING_CQE_F_*`, checked by `c/abi_check.c`). -/
+namespace CqeFlags
+def buffer      : UInt32 := 0x01  -- IORING_CQE_F_BUFFER
+def more        : UInt32 := 0x02  -- IORING_CQE_F_MORE
+def bufferShift : UInt32 := 16    -- IORING_CQE_BUFFER_SHIFT
+end CqeFlags
+
+/- Flags for `io_uring_setup` (`IORING_SETUP_*`). -/
+namespace SetupFlags
+def none   : UInt32 := 0
+def sqpoll : UInt32 := 2 -- IORING_SETUP_SQPOLL
+end SetupFlags
+
+/- Flags for `IORING_OP_ACCEPT`. -/
+namespace AcceptFlags
+def none      : UInt32 := 0
+def multishot : UInt32 := 1 -- IORING_ACCEPT_MULTISHOT
+end AcceptFlags
+
 /- Flags for `io_uring_enter`. -/
 namespace EnterFlags
 def none      : UInt32 := 0
 def getEvents : UInt32 := 1  -- IORING_ENTER_GETEVENTS
+def sqWakeup  : UInt32 := 2  -- IORING_ENTER_SQ_WAKEUP
 end EnterFlags
 
 /- Flags read from `sq_flags`. -/
 namespace SqFlags
+def needWakeup : UInt32 := 1 -- IORING_SQ_NEED_WAKEUP
 def cqOverflow : UInt32 := 2 -- IORING_SQ_CQ_OVERFLOW
 end SqFlags
 
@@ -119,12 +154,17 @@ def singleMmap : UInt32 := 1 -- IORING_FEAT_SINGLE_MMAP
 def nodrop     : UInt32 := 2 -- IORING_FEAT_NODROP
 end FeatureFlags
 
-/- Standard Linux errno constants (checked by `c/abi_check.c`). -/
+/- Standard Linux errno & `AT_FDCWD` constants (checked by `c/abi_check.c`). -/
 namespace Errno
 def eintr     : UInt32 := 4    -- EINTR
 def eagain    : UInt32 := 11   -- EAGAIN
+def etime     : UInt32 := 62   -- ETIME (normal expiry for IORING_OP_TIMEOUT)
+def enobufs   : UInt32 := 105  -- ENOBUFS (provided buffer ring temporarily empty)
 def ecanceled : UInt32 := 125  -- ECANCELED
 end Errno
+
+/-- Linux `AT_FDCWD` sentinel (`-100`) for `IORING_OP_OPENAT`. -/
+def atFdcwd : Int32 := -100
 
 /- Generational `user_data` packing: `(generation <<< 32) ||| slotIdx` prevents ABA collisions. -/
 namespace UserData

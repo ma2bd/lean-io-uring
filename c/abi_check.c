@@ -2,11 +2,14 @@
  * Compile-time & runtime ABI verification against <linux/io_uring.h>.
  * Ensures Uring/ABI.lean and c/uring_shim.c match the Linux kernel ABI exactly.
  */
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <linux/io_uring.h>
+#include <linux/time_types.h>
 
 /* Struct sizes */
 _Static_assert(sizeof(struct io_uring_sqe) == 64, "io_uring_sqe must be 64 bytes");
@@ -35,27 +38,50 @@ _Static_assert(offsetof(struct io_uring_cqe, flags)     == 12, "cqe.flags offset
 _Static_assert(IORING_OP_NOP          == 0,  "IORING_OP_NOP");
 _Static_assert(IORING_OP_READ_FIXED   == 4,  "IORING_OP_READ_FIXED");
 _Static_assert(IORING_OP_WRITE_FIXED  == 5,  "IORING_OP_WRITE_FIXED");
+_Static_assert(IORING_OP_TIMEOUT      == 11, "IORING_OP_TIMEOUT");
 _Static_assert(IORING_OP_ACCEPT       == 13, "IORING_OP_ACCEPT");
 _Static_assert(IORING_OP_ASYNC_CANCEL == 14, "IORING_OP_ASYNC_CANCEL");
+_Static_assert(IORING_OP_LINK_TIMEOUT == 15, "IORING_OP_LINK_TIMEOUT");
+_Static_assert(IORING_OP_OPENAT       == 18, "IORING_OP_OPENAT");
 _Static_assert(IORING_OP_CLOSE        == 19, "IORING_OP_CLOSE");
 _Static_assert(IORING_OP_READ         == 22, "IORING_OP_READ");
 _Static_assert(IORING_OP_WRITE        == 23, "IORING_OP_WRITE");
 _Static_assert(IORING_OP_SEND         == 26, "IORING_OP_SEND");
 _Static_assert(IORING_OP_RECV         == 27, "IORING_OP_RECV");
 
-/* Feature / setup / enter / SQ flags matching Uring/ABI.lean */
+/* SQE & CQE & setup flags matching Uring/ABI.lean */
+_Static_assert(IOSQE_FIXED_FILE        == 0x1,       "IOSQE_FIXED_FILE");
+_Static_assert(IOSQE_IO_LINK           == 0x4,       "IOSQE_IO_LINK");
+_Static_assert(IOSQE_BUFFER_SELECT     == 0x20,      "IOSQE_BUFFER_SELECT");
+_Static_assert(IORING_CQE_F_BUFFER     == 0x1,       "IORING_CQE_F_BUFFER");
+_Static_assert(IORING_CQE_F_MORE       == 0x2,       "IORING_CQE_F_MORE");
+_Static_assert(IORING_CQE_BUFFER_SHIFT == 16,        "IORING_CQE_BUFFER_SHIFT");
+_Static_assert(IORING_ACCEPT_MULTISHOT == 0x1,       "IORING_ACCEPT_MULTISHOT");
+_Static_assert(IORING_SETUP_SQPOLL     == (1U << 1), "IORING_SETUP_SQPOLL");
 _Static_assert(IORING_SETUP_NO_SQARRAY == (1U << 16), "IORING_SETUP_NO_SQARRAY");
-_Static_assert(IORING_FEAT_SINGLE_MMAP == (1U << 0),  "IORING_FEAT_SINGLE_MMAP");
-_Static_assert(IORING_FEAT_NODROP      == (1U << 1),  "IORING_FEAT_NODROP");
-_Static_assert(IORING_ENTER_GETEVENTS  == (1U << 0),  "IORING_ENTER_GETEVENTS");
-_Static_assert(IORING_SQ_CQ_OVERFLOW   == (1U << 1),  "IORING_SQ_CQ_OVERFLOW");
+_Static_assert(IORING_FEAT_SINGLE_MMAP == (1U << 0), "IORING_FEAT_SINGLE_MMAP");
+_Static_assert(IORING_FEAT_NODROP      == (1U << 1), "IORING_FEAT_NODROP");
+_Static_assert(IORING_ENTER_GETEVENTS  == (1U << 0), "IORING_ENTER_GETEVENTS");
+_Static_assert(IORING_ENTER_SQ_WAKEUP  == (1U << 1), "IORING_ENTER_SQ_WAKEUP");
+_Static_assert(IORING_SQ_NEED_WAKEUP   == (1U << 0), "IORING_SQ_NEED_WAKEUP");
+_Static_assert(IORING_SQ_CQ_OVERFLOW   == (1U << 1), "IORING_SQ_CQ_OVERFLOW");
 
-/* Registration opcodes and standard Linux errno values used in Uring/ABI.lean */
-_Static_assert(IORING_REGISTER_BUFFERS   == 0,   "IORING_REGISTER_BUFFERS");
-_Static_assert(IORING_UNREGISTER_BUFFERS == 1,   "IORING_UNREGISTER_BUFFERS");
-_Static_assert(EINTR                     == 4,   "EINTR");
-_Static_assert(EAGAIN                    == 11,  "EAGAIN");
-_Static_assert(ECANCELED                 == 125, "ECANCELED");
+/* Registration opcodes, timespec layout, and errno constants */
+_Static_assert(IORING_REGISTER_BUFFERS     == 0,    "IORING_REGISTER_BUFFERS");
+_Static_assert(IORING_UNREGISTER_BUFFERS   == 1,    "IORING_UNREGISTER_BUFFERS");
+_Static_assert(IORING_REGISTER_FILES       == 2,    "IORING_REGISTER_FILES");
+_Static_assert(IORING_UNREGISTER_FILES     == 3,    "IORING_UNREGISTER_FILES");
+_Static_assert(IORING_REGISTER_PBUF_RING   == 22,   "IORING_REGISTER_PBUF_RING");
+_Static_assert(IORING_UNREGISTER_PBUF_RING == 23,   "IORING_UNREGISTER_PBUF_RING");
+_Static_assert(AT_FDCWD                    == -100, "AT_FDCWD");
+_Static_assert(sizeof(struct __kernel_timespec) == 16, "__kernel_timespec size");
+_Static_assert(offsetof(struct __kernel_timespec, tv_sec)  == 0, "tv_sec offset");
+_Static_assert(offsetof(struct __kernel_timespec, tv_nsec) == 8, "tv_nsec offset");
+_Static_assert(EINTR                       == 4,    "EINTR");
+_Static_assert(EAGAIN                      == 11,   "EAGAIN");
+_Static_assert(ETIME                       == 62,   "ETIME");
+_Static_assert(ENOBUFS                     == 105,  "ENOBUFS");
+_Static_assert(ECANCELED                   == 125,  "ECANCELED");
 
 int main(void) {
     printf("abi_check: all io_uring ABI static assertions passed (sqe=%zuB, cqe=%zuB)\n",

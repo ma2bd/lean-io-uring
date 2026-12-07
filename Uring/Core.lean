@@ -14,48 +14,64 @@ namespace Uring
 /-- High-level typed descriptor of every supported `io_uring` SQE operation. -/
 inductive CoreOp where
   | nop
-  | read       (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
-  | write      (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
-  | readFixed  (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
-  | writeFixed (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
-  | accept     (fd : Int32) (flags : UInt32 := 0)
-  | recv       (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
-  | send       (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
-  | close      (fd : Int32)
+  | read        (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | write       (fd : Int32) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | readFixed   (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | writeFixed  (fd : Int32) (bufIdx : UInt16) (addr : UInt64) (len : UInt32) (offset : UInt64)
+  | openat      (dirfd : Int32) (pathAddr : UInt64) (nativeFlags : UInt32) (mode : UInt32 := 0o644)
+  | accept      (fd : Int32) (flags : UInt32 := 0) (ioprio : UInt16 := 0)
+  | recv        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  | recvBufRing (fd : Int32) (bufGroup : UInt16) (len : UInt32 := 0) (flags : UInt32 := 0)
+  | send        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  | close       (fd : Int32)
   | asyncCancel (targetToken : UInt64) (flags : UInt32 := 0)
+  | timeout     (tsAddr : UInt64) (count : UInt64 := 0) (flags : UInt32 := 0)
+  | linkTimeout (tsAddr : UInt64) (flags : UInt32 := 0)
   deriving Repr, DecidableEq, Inhabited
 
-/-- Encode a typed `CoreOp` + generational `userData` token into the 64-byte `RawSqe`. -/
-def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) : RawSqe :=
+/-- Encode a typed `CoreOp`, generational `userData`, and optional `IOSQE_*` flags into a 64B `RawSqe`. -/
+def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) (sqeFlags : UInt8 := SqeFlags.none) : RawSqe :=
   match op with
   | .nop =>
-    { opcode := Opcode.nop.toUInt8, fd := -1, userData := userData }
+    { opcode := Opcode.nop.toUInt8, flags := sqeFlags, fd := -1, userData := userData }
   | .read fd addr len offset =>
-    { opcode := Opcode.read.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.read.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       off := offset, userData := userData }
   | .write fd addr len offset =>
-    { opcode := Opcode.write.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.write.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       off := offset, userData := userData }
   | .readFixed fd bufIdx addr len offset =>
-    { opcode := Opcode.readFixed.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.readFixed.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       off := offset, bufIndex := bufIdx, userData := userData }
   | .writeFixed fd bufIdx addr len offset =>
-    { opcode := Opcode.writeFixed.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.writeFixed.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       off := offset, bufIndex := bufIdx, userData := userData }
-  | .accept fd flags =>
-    { opcode := Opcode.accept.toUInt8, fd := fd, addr := 0, off := 0,
-      opFlags := flags, userData := userData }
+  | .openat dirfd pathAddr nativeFlags mode =>
+    { opcode := Opcode.openat.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,
+      len := mode, opFlags := nativeFlags, userData := userData }
+  | .accept fd flags ioprio =>
+    { opcode := Opcode.accept.toUInt8, flags := sqeFlags, ioprio := ioprio, fd := fd,
+      addr := 0, off := 0, opFlags := flags, userData := userData }
   | .recv fd addr len flags =>
-    { opcode := Opcode.recv.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.recv.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       opFlags := flags, userData := userData }
+  | .recvBufRing fd bufGroup len flags =>
+    { opcode := Opcode.recv.toUInt8, flags := sqeFlags ||| SqeFlags.bufferSelect, fd := fd,
+      addr := 0, len := len, opFlags := flags, bufIndex := bufGroup, userData := userData }
   | .send fd addr len flags =>
-    { opcode := Opcode.send.toUInt8, fd := fd, addr := addr, len := len,
+    { opcode := Opcode.send.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       opFlags := flags, userData := userData }
   | .close fd =>
-    { opcode := Opcode.close.toUInt8, fd := fd, userData := userData }
+    { opcode := Opcode.close.toUInt8, flags := sqeFlags, fd := fd, userData := userData }
   | .asyncCancel targetToken flags =>
-    { opcode := Opcode.asyncCancel.toUInt8, fd := -1, addr := targetToken,
+    { opcode := Opcode.asyncCancel.toUInt8, flags := sqeFlags, fd := -1, addr := targetToken,
       opFlags := flags, userData := userData }
+  | .timeout tsAddr count flags =>
+    { opcode := Opcode.timeout.toUInt8, flags := sqeFlags, fd := -1, addr := tsAddr,
+      len := 1, off := count, opFlags := flags, userData := userData }
+  | .linkTimeout tsAddr flags =>
+    { opcode := Opcode.linkTimeout.toUInt8, flags := sqeFlags, fd := -1, addr := tsAddr,
+      len := 1, off := 0, opFlags := flags, userData := userData }
 
 /-- Metadata tracked for each in-flight submission in `InFlightTable`. -/
 structure InFlightEntry (α : Type) where
@@ -197,7 +213,8 @@ def inFlightCount (eng : CoreEngine α) : Nat := eng.table.inFlight
   Enforces admission control: returns `.error` if table is full or SQ has no free slot.
 -/
 def submitOp {m : Type → Type} [Monad m] [RingMem m]
-    (eng : CoreEngine α) (op : CoreOp) (payload : α) (bufSlot : Option SlotId := none) :
+    (eng : CoreEngine α) (op : CoreOp) (payload : α)
+    (bufSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
     m (Except String (UInt64 × CoreEngine α)) := do
   if eng.table.inFlight ≥ eng.ring.cqGeom.cap then
     return .error "CQ admission bound reached; reap completions before submitting more ops"
@@ -205,7 +222,7 @@ def submitOp {m : Type → Type} [Monad m] [RingMem m]
   match eng.table.insert entry with
   | none => return .error "InFlightTable full"
   | some (tok, table') =>
-    let sqe := op.toRawSqe tok
+    let sqe := op.toRawSqe tok sqeFlags
     match ← eng.ring.tryPushSqe sqe with
     | none => return .error "SQ ring full; call flush before submitting more ops"
     | some ring' => return .ok (tok, { ring := ring', table := table' })

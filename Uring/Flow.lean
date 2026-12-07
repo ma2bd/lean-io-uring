@@ -30,6 +30,29 @@ private def attach (sw : Switch) (fd : Int32) : UringM File := do
       pure ())
   return f
 
+/-- Open a file asynchronously via `IORING_OP_OPENAT` (zero POSIX `open()` syscall!) and attach to `sw`. -/
+def openAsync (sw : Switch) (path : String) (portableFlags : UInt32) (mode : UInt32 := 0o644) :
+    UringM File :=
+  UringM.withSlot fun pathSlot => do
+    let r ← UringM.getReactor
+    let pathBytes := path.toUTF8.push 0 -- NUL-terminated C string in pinned slot
+    r.writeSlotBytes pathSlot pathBytes 0
+    let pathAddr ← r.slotAddr pathSlot
+    let nativeFlags ← Posix.nativeOpenFlags portableFlags
+    let fd ← sw.submitChecked (.openat atFdcwd pathAddr nativeFlags mode) (some pathSlot)
+    attach sw fd
+
+/-- Open a file for reading asynchronously via `IORING_OP_OPENAT` and attach to `sw`. -/
+def openReadAsync (sw : Switch) (path : String) (direct : Bool := false) : UringM File := do
+  let flags := if direct then Posix.OpenFlags.rdonly ||| Posix.OpenFlags.direct else Posix.OpenFlags.rdonly
+  openAsync sw path flags
+
+/-- Open (creating/truncating) a file for writing asynchronously via `IORING_OP_OPENAT` and attach to `sw`. -/
+def openWriteAsync (sw : Switch) (path : String) (direct : Bool := false) : UringM File := do
+  let base := Posix.OpenFlags.wronly ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc
+  let flags := if direct then base ||| Posix.OpenFlags.direct else base
+  openAsync sw path flags
+
 /-- Open a file for reading and attach its lifecycle to `sw`. -/
 def openRead (sw : Switch) (path : String) (direct : Bool := false) : UringM File := do
   let flags := if direct then Posix.OpenFlags.rdonly ||| Posix.OpenFlags.direct else Posix.OpenFlags.rdonly

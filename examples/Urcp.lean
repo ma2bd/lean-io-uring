@@ -57,27 +57,28 @@ private def copyBlockingMany (srcDir dstDir : String) (count chunkSize : Nat) : 
     total := total + n
   return total
 
-/-- Many small files copy: concurrent batched `io_uring` workers sharing registered fixed buffers. -/
+/-- Many small files copy: 100% ring-native concurrent `IORING_OP_OPENAT` + `READ_FIXED` +
+    `WRITE_FIXED` + `CLOSE` workers (zero synchronous POSIX `open()` syscalls!). -/
 private def copyUringMany (srcDir dstDir : String) (count depth chunkSize : Nat) : IO UInt64 := do
-  let entries : UInt32 := UInt32.ofNat (max 32 (depth * 2))
-  let slots : UInt32 := UInt32.ofNat (max 4 depth)
+  let entries : UInt32 := UInt32.ofNat (max 64 (depth * 4))
+  let slots : UInt32 := UInt32.ofNat (max 8 (depth * 2))
   let totalRef ← IO.mkRef (0 : UInt64)
   let nextIdxRef ← IO.mkRef (0 : Nat)
   Reactor.run (entries := entries) (bufSlots := slots) (bufSize := UInt32.ofNat chunkSize) do
     Switch.run fun sw => do
       for _ in [:max 1 depth] do
         sw.fork do
-          UringM.withSlot fun slot => do
-            let mut active := true
-            while active do
-              let idx? ← nextIdxRef.modifyGet fun i =>
-                if i < count then (some i, i + 1) else (none, i)
-              match idx? with
-              | none => active := false
-              | some i =>
-                Switch.run fun fsw => do
-                  let fSrc ← File.openRead fsw s!"{srcDir}/f_{i}.bin"
-                  let fDst ← File.openWrite fsw s!"{dstDir}/f_{i}.bin"
+          let mut active := true
+          while active do
+            let idx? ← nextIdxRef.modifyGet fun i =>
+              if i < count then (some i, i + 1) else (none, i)
+            match idx? with
+            | none => active := false
+            | some i =>
+              Switch.run fun fsw => do
+                let fSrc ← File.openReadAsync fsw s!"{srcDir}/f_{i}.bin"
+                let fDst ← File.openWriteAsync fsw s!"{dstDir}/f_{i}.bin"
+                UringM.withSlot fun slot => do
                   let mut off : UInt64 := 0
                   let mut eof := false
                   while !eof do

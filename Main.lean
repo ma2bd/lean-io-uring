@@ -573,8 +573,95 @@ def testM2AsyncRingBridge : IO Unit := do
   finally
     ar.shutdown
 
+/-- M5.1: Ring-native `IORING_OP_OPENAT` async open + write + read + close (zero POSIX `open()`). -/
+def testM5AsyncOpenat : IO Unit := do
+  let path := "/tmp/lean_uring_m5_openat.bin"
+  let msg := "post-POSIX IORING_OP_OPENAT verified!".toUTF8
+  let readBack ← Reactor.run (entries := 32) (bufSlots := 8) (bufSize := 4096) do
+    Switch.run fun sw => do
+      let fw ← File.openWriteAsync sw path
+      fw.writeAt msg 0
+      fw.close
+      let fr ← File.openReadAsync sw path
+      fr.readAt msg.size.toUInt32 0
+  if readBack != msg then
+    throw (IO.userError "M5.1 openat round-trip mismatch!")
+  IO.println s!"[PASS] M5.1 Linux IORING_OP_OPENAT async open/write/read/close ({msg.size} bytes)"
+
+/-- M5.2: `IORING_REGISTER_FILES` + `IOSQE_FIXED_FILE` direct descriptor I/O. -/
+def testM5FixedFiles : IO Unit := do
+  let path := "/tmp/lean_uring_m5_fixed_fd.bin"
+  let msg := "IOSQE_FIXED_FILE direct descriptor write+read!".toUTF8
+  let fd ← Posix.openFile path (Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc)
+  let ring ← LinuxRing.openRing 16
+  ring.registerFiles #[fd]
+  let pool0 ← RegionPool.create 2 4096
+  let some (wSlot, pool1) := pool0.alloc | throw (IO.userError "alloc wSlot")
+  let some (rSlot, pool2) := pool1.alloc | throw (IO.userError "alloc rSlot")
+  let _ ← expectOk "writeBytes fixed fd" (← pool2.writeBytes wSlot msg)
+  let wAddr ← pool2.slotAddr wSlot
+  let rAddr ← pool2.slotAddr rSlot
+
+  let poolDone ← (show LinuxM RegionPool from do
+    let mut pool := pool2
+    let mut eng ← CoreEngine.init (α := String)
+    -- Fixed file index 0 with IOSQE_FIXED_FILE (not raw OS fd!)
+    let (wTok, eng1) ← expectOk "fixed write"
+      (← eng.submitOp (.write 0 wAddr msg.size.toUInt32 0) "w" (some wSlot) SqeFlags.fixedFile)
+    pool ← expectOk "inFlight w" (pool.markInFlight wSlot wTok)
+    let (wComps, eng2) ← drainUntil eng1 1
+    if wComps[0]!.cqe.res.toInt != msg.size then
+      throw (IO.userError s!"fixed file write returned {wComps[0]!.cqe.res}")
+    pool ← expectOk "reclaim w" (pool.reclaimFromKernel wSlot wTok)
+
+    let (rTok, eng3) ← expectOk "fixed read"
+      (← eng2.submitOp (.read 0 rAddr msg.size.toUInt32 0) "r" (some rSlot) SqeFlags.fixedFile)
+    pool ← expectOk "inFlight r" (pool.markInFlight rSlot rTok)
+    let (rComps, _) ← drainUntil eng3 1
+    if rComps[0]!.cqe.res.toInt != msg.size then
+      throw (IO.userError s!"fixed file read returned {rComps[0]!.cqe.res}")
+    pool ← expectOk "reclaim r" (pool.reclaimFromKernel rSlot rTok)
+    let got ← expectOk "readBytes fixed fd" (← pool.readBytes rSlot msg.size.toUInt32)
+    if got != msg then throw (IO.userError "M5.2 fixed file content mismatch!")
+    return pool
+  ).run ring
+
+  let pool3 ← expectOk "rel w" (poolDone.release wSlot)
+  let pool4 ← expectOk "rel r" (pool3.release rSlot)
+  pool4.destroy
+  ring.unregisterFiles
+  ring.close
+  Posix.closeFd fd
+  IO.println s!"[PASS] M5.2 Linux IORING_REGISTER_FILES + IOSQE_FIXED_FILE ({msg.size} bytes verified)"
+
+/-- M5.3: Native `IORING_OP_TIMEOUT` sleep (`UringM.sleepMs`). -/
+def testM5TimeoutSleep : IO Unit := do
+  let t0 ← IO.monoNanosNow
+  Reactor.run (entries := 16) (bufSlots := 4) (bufSize := 1024) do
+    UringM.sleepMs 25
+  let t1 ← IO.monoNanosNow
+  let elapsedMs := (t1 - t0) / 1000000
+  if elapsedMs < 20 then
+    throw (IO.userError s!"M5.3 sleepMs 25 returned too early ({elapsedMs} ms)")
+  IO.println s!"[PASS] M5.3 Linux IORING_OP_TIMEOUT sleep (requested=25ms, elapsed={elapsedMs}ms)"
+
+/-- M5.4: Linked SQEs (`IOSQE_IO_LINK` + `IORING_OP_LINK_TIMEOUT`) canceling a blocked pipe read. -/
+def testM5LinkedTimeout : IO Unit := do
+  let (rfd, wfd) ← Posix.pipe
+  let (opCqe, tsCqe) ← Reactor.run (entries := 16) (bufSlots := 4) (bufSize := 1024) do
+    UringM.withSlot fun slot => do
+      let r ← UringM.getReactor
+      let addr ← r.slotAddr slot
+      let pair ← UringM.submitWithTimeout (.read rfd addr 64 0) (some slot) 20
+      let _ ← UringM.submitOp (.close rfd)
+      let _ ← UringM.submitOp (.close wfd)
+      return pair
+  if opCqe.errno? != some Errno.ecanceled then
+    throw (IO.userError s!"M5.4 expected -ECANCELED for linked read, got res={opCqe.res}")
+  IO.println s!"[PASS] M5.4 Linux IOSQE_IO_LINK + IORING_OP_LINK_TIMEOUT (read=-ECANCELED, timeout_res={tsCqe.res})"
+
 def main : IO UInt32 := do
-  IO.println "=== M0 + M1 + M2: lean-io-uring test suite ==="
+  IO.println "=== M0 + M1 + M2 + M5: lean-io-uring test suite ==="
 
   -- M0 checks
   let g4 : RingGeom := ⟨2, by decide, by decide⟩
@@ -612,5 +699,11 @@ def main : IO UInt32 := do
   testM2SwitchCancelOnError
   testM2AsyncRingBridge
 
-  IO.println "=== All M0 + M1 + M2 checks passed ==="
+  -- M5 checks
+  testM5AsyncOpenat
+  testM5FixedFiles
+  testM5TimeoutSleep
+  testM5LinkedTimeout
+
+  IO.println "=== All M0 + M1 + M2 + M5 checks passed ==="
   return 0

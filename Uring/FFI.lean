@@ -94,6 +94,12 @@ opaque registerBuffers (ring : @& RawRing) (region : @& RawRegion) : IO Unit
 @[extern "lean_uring_unregister_buffers"]
 opaque unregisterBuffers (ring : @& RawRing) : IO Unit
 
+@[extern "lean_uring_register_files"]
+opaque registerFilesRaw (ring : @& RawRing) (fds : @& Array UInt32) : IO Unit
+
+@[extern "lean_uring_unregister_files"]
+opaque unregisterFiles (ring : @& RawRing) : IO Unit
+
 end RawRing
 
 namespace RawRegion
@@ -128,6 +134,9 @@ def creat  : UInt32 := 4
 def trunc  : UInt32 := 8
 def direct : UInt32 := 16
 end OpenFlags
+
+@[extern "lean_uring_native_open_flags"]
+opaque nativeOpenFlags (portableFlags : UInt32) : BaseIO UInt32
 
 @[extern "lean_uring_open_file"]
 private opaque openFileRaw (path : @& String) (flags : UInt32) (mode : UInt32) : IO UInt32
@@ -219,6 +228,12 @@ def registerBuffers (r : LinuxRing) (reg : RawRegion) : IO Unit :=
 
 def unregisterBuffers (r : LinuxRing) : IO Unit :=
   RawRing.unregisterBuffers r.raw
+
+def registerFiles (r : LinuxRing) (fds : Array Int32) : IO Unit :=
+  RawRing.registerFilesRaw r.raw (fds.map Int32.toUInt32)
+
+def unregisterFiles (r : LinuxRing) : IO Unit :=
+  RawRing.unregisterFiles r.raw
 
 def close (r : LinuxRing) : BaseIO Unit :=
   RawRing.close r.raw

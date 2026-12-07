@@ -508,6 +508,61 @@ LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg ring_obj) 
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* Register a fixed file descriptor table (`IORING_REGISTER_FILES`) from a Lean `Array UInt32`. */
+LEAN_EXPORT lean_obj_res lean_uring_register_files(
+    b_lean_obj_arg ring_obj,
+    b_lean_obj_arg fd_arr_obj
+) {
+    raw_ring_t *r = unbox_ring(ring_obj);
+    if (r->closed) {
+        return lean_io_result_mk_error(lean_decode_io_error(EBADF, lean_box(0)));
+    }
+    size_t n = lean_array_size(fd_arr_obj);
+    if (n == 0) {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, lean_box(0)));
+    }
+    int32_t *fds = (int32_t *)malloc(n * sizeof(int32_t));
+    if (!fds) {
+        return lean_io_result_mk_error(lean_decode_io_error(ENOMEM, lean_box(0)));
+    }
+    for (size_t i = 0; i < n; i++) {
+        fds[i] = (int32_t)lean_unbox_uint32(lean_array_get_core(fd_arr_obj, i));
+    }
+    int ret = sys_io_uring_register(r->ring_fd, IORING_REGISTER_FILES, fds, (unsigned)n);
+    int err = errno;
+    free(fds);
+    if (ret < 0) {
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg ring_obj) {
+    raw_ring_t *r = unbox_ring(ring_obj);
+    if (r->closed) {
+        return lean_io_result_mk_error(lean_decode_io_error(EBADF, lean_box(0)));
+    }
+    int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_FILES, NULL, 0);
+    if (ret < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, lean_box(0)));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Translate portable OpenFlags bitmask into native Linux O_* flags for IORING_OP_OPENAT. */
+LEAN_EXPORT uint32_t lean_uring_native_open_flags(uint32_t portable_flags) {
+    int flags = O_CLOEXEC;
+    uint32_t acc = portable_flags & 3U;
+    if (acc == 0) flags |= O_RDONLY;
+    else if (acc == 1) flags |= O_WRONLY;
+    else flags |= O_RDWR;
+    if (portable_flags & (1U << 2)) flags |= O_CREAT;
+    if (portable_flags & (1U << 3)) flags |= O_TRUNC;
+    if (portable_flags & (1U << 4)) flags |= O_DIRECT;
+    return (uint32_t)flags;
+}
+
 /* =========================================================================
  * 3. Minimal POSIX fd / pipe / loopback TCP helpers for M1-M3
  * ========================================================================= */
@@ -703,6 +758,9 @@ LEAN_EXPORT lean_obj_res lean_uring_register_buffers(b_lean_obj_arg r, b_lean_ob
     (void)r; (void)reg; return linux_only_err();
 }
 LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg r) { (void)r; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_register_files(b_lean_obj_arg r, b_lean_obj_arg a) { (void)r; (void)a; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg r) { (void)r; return linux_only_err(); }
+LEAN_EXPORT uint32_t lean_uring_native_open_flags(uint32_t f) { return f; }
 LEAN_EXPORT lean_obj_res lean_uring_open_file(b_lean_obj_arg p, uint32_t f, uint32_t m) { (void)p; (void)f; (void)m; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_file_size(uint32_t fd) { (void)fd; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd, uint64_t sz) { (void)fd; (void)sz; return linux_only_err(); }

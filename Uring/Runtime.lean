@@ -142,7 +142,8 @@ def readSlotBytes (r : Reactor) (s : SlotId) (len : UInt32) (offset : UInt32 := 
   the matching `RawCqe` (after reclaiming `bufSlot` back to `userOwned`).
 -/
 partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
-    (onToken : UInt64 → IO Unit) (onDone : Except IO.Error RawCqe → IO Unit) : IO Unit := do
+    (onToken : UInt64 → IO Unit) (onDone : Except IO.Error RawCqe → IO Unit)
+    (sqeFlags : UInt8 := SqeFlags.none) : IO Unit := do
   let st ← r.state.get
   -- If SQ is locally full, flush without blocking first to make room
   let mut eng := st.eng
@@ -155,7 +156,7 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
   -- If CQ admission bound or table is full, park until a CQE is reaped
   if eng.inFlightCount ≥ eng.ring.cqGeom.cap || eng.ring.cachedSqFree == 0 then
     r.state.modify fun s =>
-      { s with eng := eng, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufSlot onToken onDone) }
+      { s with eng := eng, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufSlot onToken onDone sqeFlags) }
     return
   -- Wrap completion callback to automatically reclaim pinned slot ownership
   let cb : RawCqe → IO Unit := fun cqe => do
@@ -168,7 +169,7 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
       | .error e => onDone (.error (IO.userError e)); return
       | .ok () => pure ()
     onDone (.ok cqe)
-  match ← LinuxM.exec r.ring (eng.submitOp op cb bufSlot) with
+  match ← LinuxM.exec r.ring (eng.submitOp op cb bufSlot sqeFlags) with
   | .error e =>
     r.state.modify fun s => { s with eng := eng }
     onDone (.error (IO.userError s!"Reactor submitOp failed: {e}"))
@@ -183,6 +184,62 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
         return
     r.state.modify fun s => { s with eng := eng', pool := pool }
     onToken tok
+
+/--
+  Atomically submit two consecutive SQEs where `op1` has `IOSQE_IO_LINK` set so the
+  Linux kernel links `op2` (e.g., `IORING_OP_LINK_TIMEOUT`) directly to `op1`.
+  Waits until BOTH CQEs arrive (ensuring both buffer slots are safely reclaimed) and
+  returns `(cqe1, cqe2)`.
+-/
+partial def submitLinkedPair (r : Reactor)
+    (op1 : CoreOp) (slot1 : Option SlotId) (flags1 : UInt8)
+    (op2 : CoreOp) (slot2 : Option SlotId)
+    (onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit) : IO Unit := do
+  let st ← r.state.get
+  let mut eng := st.eng
+  if eng.ring.cachedSqFree < 2 then
+    match ← LinuxM.exec r.ring (eng.flush 0) with
+    | .ok (_, eng') => eng := eng'
+    | .error e => onDone (.error (IO.userError s!"Reactor flush failed: {e}")); return
+  if eng.inFlightCount + 2 > eng.ring.cqGeom.cap || eng.ring.cachedSqFree < 2 then
+    r.state.modify fun s =>
+      { s with eng := eng, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone) }
+    return
+  let cqe1Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
+  let cqe2Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
+  let finishIfBoth : IO Unit := do
+    if let (some c1, some c2) := (← cqe1Ref.get, ← cqe2Ref.get) then
+      onDone (.ok (c1, c2))
+  let reclaim (slot? : Option SlotId) (tok : UInt64) : IO Unit := do
+    if let some slot := slot? then
+      r.state.modify fun s =>
+        match s.pool.reclaimFromKernel slot tok with
+        | .ok pool' => { s with pool := pool' }
+        | .error _  => s
+  let cb1 : RawCqe → IO Unit := fun cqe => do
+    reclaim slot1 cqe.userData
+    cqe1Ref.set (some cqe)
+    finishIfBoth
+  let cb2 : RawCqe → IO Unit := fun cqe => do
+    reclaim slot2 cqe.userData
+    cqe2Ref.set (some cqe)
+    finishIfBoth
+  match ← LinuxM.exec r.ring (eng.submitOp op1 cb1 slot1 (flags1 ||| SqeFlags.ioLink)) with
+  | .error e =>
+    r.state.modify fun s => { s with eng := eng }
+    onDone (.error (IO.userError s!"submitLinkedPair op1 failed: {e}"))
+  | .ok (tok1, eng1) =>
+    match ← LinuxM.exec r.ring (eng1.submitOp op2 cb2 slot2 SqeFlags.none) with
+    | .error e =>
+      r.state.modify fun s => { s with eng := eng1 }
+      onDone (.error (IO.userError s!"submitLinkedPair op2 failed: {e}"))
+    | .ok (tok2, eng2) =>
+      let mut pool := st.pool
+      if let some s1 := slot1 then
+        if let .ok p' := pool.markInFlight s1 tok1 then pool := p'
+      if let some s2 := slot2 then
+        if let .ok p' := pool.markInFlight s2 tok2 then pool := p'
+      r.state.modify fun s => { s with eng := eng2, pool := pool }
 
 /-- Issue an `IORING_OP_ASYNC_CANCEL` targeting an in-flight token `tok` (best-effort). -/
 def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
@@ -281,18 +338,57 @@ def withSlot (f : SlotId → UringM α) : UringM α := ⟨fun r k =>
       k res⟩
 
 /-- Submit a `CoreOp` and suspend the current fiber until its CQE arrives. -/
-def submitOp (op : CoreOp) (bufSlot : Option SlotId := none) : UringM RawCqe := ⟨fun r k =>
-  r.submitCoreOp op bufSlot (fun _ => pure ()) k⟩
+def submitOp (op : CoreOp) (bufSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
+    UringM RawCqe := ⟨fun r k =>
+  r.submitCoreOp op bufSlot (fun _ => pure ()) k sqeFlags⟩
 
 /-- Submit a `CoreOp` and assert a non-negative CQE result (retrying `-EINTR` automatically). -/
-partial def submitChecked (op : CoreOp) (bufSlot : Option SlotId := none) : UringM Int32 := do
-  let cqe ← submitOp op bufSlot
+partial def submitChecked (op : CoreOp) (bufSlot : Option SlotId := none)
+    (sqeFlags : UInt8 := SqeFlags.none) : UringM Int32 := do
+  let cqe ← submitOp op bufSlot sqeFlags
   if cqe.isOk then
     return cqe.res
   else if cqe.errno? == some Errno.eintr then
-    submitChecked op bufSlot
+    submitChecked op bufSlot sqeFlags
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
+
+/-- Encode a nanosecond duration as a 16-byte little-endian Linux `struct __kernel_timespec`. -/
+def encodeTimespecLE (nanos : UInt64) : ByteArray := Id.run do
+  let sec := nanos / 1000000000
+  let nsec := nanos % 1000000000
+  let mut bs := ByteArray.emptyWithCapacity 16
+  for i in [:8] do
+    bs := bs.push (sec >>> UInt64.ofNat (i * 8)).toUInt8
+  for i in [:8] do
+    bs := bs.push (nsec >>> UInt64.ofNat (i * 8)).toUInt8
+  return bs
+
+/-- Native `io_uring` asynchronous sleep via `IORING_OP_TIMEOUT` (zero `libuv` / OS timer threads). -/
+def sleepMs (ms : UInt64) : UringM Unit :=
+  withSlot fun slot => do
+    let r ← getReactor
+    r.writeSlotBytes slot (encodeTimespecLE (ms * 1000000)) 0
+    let tsAddr ← r.slotAddr slot
+    let cqe ← submitOp (.timeout tsAddr 0 0) (some slot)
+    if cqe.errno? == some Errno.etime || cqe.isOk then
+      pure ()
+    else
+      throw (IO.userError s!"UringM.sleepMs failed with res={cqe.res}")
+
+/--
+  Submit `op` linked atomically (`IOSQE_IO_LINK`) with an `IORING_OP_LINK_TIMEOUT` of `timeoutMs`.
+  Returns `(opCqe, timeoutCqe)`. If the deadline expires before `op` finishes, the kernel
+  cancels `op` (`opCqe.errno? == some Errno.ecanceled`).
+-/
+def submitWithTimeout (op : CoreOp) (opSlot : Option SlotId) (timeoutMs : UInt64)
+    (sqeFlags : UInt8 := SqeFlags.none) : UringM (RawCqe × RawCqe) :=
+  withSlot fun tsSlot => do
+    let r ← getReactor
+    r.writeSlotBytes tsSlot (encodeTimespecLE (timeoutMs * 1000000)) 0
+    let tsAddr ← r.slotAddr tsSlot
+    ⟨fun r' k =>
+      r'.submitLinkedPair op opSlot sqeFlags (.linkTimeout tsAddr 0) (some tsSlot) k⟩
 
 /-- Get the fixed slot size (bytes) of the reactor's registered buffer pool. -/
 def bufSlotSize : UringM UInt32 := do
