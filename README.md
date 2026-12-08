@@ -7,8 +7,9 @@ specification and mechanized proofs in pure Lean 4.
 Inspired by Anil Madhavapeddy's proposal,
 [*An io_uring IO implementation for Lean*](https://anil.recoil.org/ideas/lean-io-uring-backend).
 
-**The live manual is in `doc/`** — a Verso manual built as a sibling Lake package that pulls
-every declaration, signature, and docstring straight from the Lean source at build time.
+**Read the live manual at [ma2bd.github.io/lean-io-uring](https://ma2bd.github.io/lean-io-uring/)** —
+a Verso manual (`doc/`) built as a sibling Lake package that pulls every declaration, signature,
+and docstring straight from the Lean source at build time.
 
 ## Build & Test (Linux)
 
