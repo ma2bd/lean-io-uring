@@ -29,7 +29,7 @@ Userspace `readBytes` and `writeBytes` are permitted *only* in `userOwned`. Subm
 `IORING_OP_ASYNC_CANCEL` moves a slot to `cancelling`, keeping it inaccessible to userspace until
 the original operation's CQE has actually drained from the CQ ring.
 
-{docstring BufState}
+{docstring BufferState}
 
 {docstring SlotId}
 
@@ -76,7 +76,7 @@ duplicate final completion token (ABA prevention).
 # The generic `CoreEngine`
 
 `CoreEngine` combines `RingState` with `InFlightTable` over any `[Monad m] [RingMem m]` backend
-and enforces CQ admission control (`inFlight < cqGeom.cap`) to avoid CQ overflow in normal
+and enforces CQ admission control (`inFlight < cqGeometry.cap`) to avoid CQ overflow in normal
 operation.
 
 {docstring CompletedOp}

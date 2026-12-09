@@ -17,7 +17,7 @@ and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
 
 : *M0 — Skeleton & ABI* (`c1284b1`)
 
-  Lake project, `RingGeom`, 64B `RawSqe` / 16B `RawCqe`, `RingMem`, pure simulator (`FIFO` /
+  Lake project, `RingGeometry`, 64B `RawSqe` / 16B `RawCqe`, `RingMem`, pure simulator (`FIFO` /
   `LIFO` / CQ overflow), minimal C shim (`IORING_SETUP_NO_SQARRAY` + `IORING_FEAT_NODROP`),
   `c/abi_check.c`, and 1,000-NOP wrap-around tests passing on Linux 7.0 `aarch64`.
 
@@ -67,7 +67,7 @@ and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
 
   Added `IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE` (`InFlightTable.peek`,
   `Listener.acceptMultishot`), kernel-managed provided buffer rings (`IORING_REGISTER_PBUF_RING` +
-  `IOSQE_BUFFER_SELECT`, `BufRing`), `IORING_SETUP_SQPOLL` (`IORING_SQ_NEED_WAKEUP`), and
+  `IOSQE_BUFFER_SELECT`, `BufferRing`), `IORING_SETUP_SQPOLL` (`IORING_SQ_NEED_WAKEUP`), and
   thread-per-core `SO_REUSEPORT` scaling (`--workers=4 --multishot` reached `493,136 req/s`,
   `p50 = 258 µs`, `p99 = 384 µs`).
 

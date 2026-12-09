@@ -15,9 +15,9 @@ namespace Uring
 /-- Minimal primitive interface over a pair of shared-memory SQ/CQ rings. -/
 class RingMem (m : Type → Type) where
   /-- Power-of-two geometry of the Submission Queue. -/
-  sqGeom             : m RingGeom
+  sqGeometry             : m RingGeometry
   /-- Power-of-two geometry of the Completion Queue. -/
-  cqGeom             : m RingGeom
+  cqGeometry             : m RingGeometry
   /-- Atomic acquire load of the kernel-updated `sq_head` cursor. -/
   loadSqHeadAcquire  : m UInt32
   /-- Atomic release store publishing userspace's `sq_tail` to the kernel. -/
@@ -38,15 +38,15 @@ class RingMem (m : Type → Type) where
 /-- Userspace-local cached view of ring cursors and unsubmitted SQE count. -/
 structure RingState where
   /-- Power-of-two Submission Queue geometry. -/
-  sqGeom    : RingGeom
+  sqGeometry    : RingGeometry
   /-- Power-of-two Completion Queue geometry. -/
-  cqGeom    : RingGeom
+  cqGeometry    : RingGeometry
   /-- Cached kernel SQ head (may lag behind the shared `sq_head`). -/
   sqHead    : UInt32 := 0
   /-- Userspace local SQ tail (next free SQ slot to prepare). -/
   sqTail    : UInt32 := 0
   /-- Last SQ tail published to the kernel via `storeSqTailRelease`. -/
-  sqPubTail : UInt32 := 0
+  sqPublishedTail : UInt32 := 0
   /-- Userspace CQ head (next unread CQE slot). -/
   cqHead    : UInt32 := 0
   /-- Cached kernel CQ tail (may lag behind the shared `cq_tail`). -/
@@ -57,30 +57,30 @@ namespace RingState
 
 /-- Initialize userspace cursor state from the shared rings. -/
 def init {m : Type → Type} [Monad m] [RingMem m] : m RingState := do
-  let sqG ← RingMem.sqGeom
-  let cqG ← RingMem.cqGeom
+  let sqG ← RingMem.sqGeometry
+  let cqG ← RingMem.cqGeometry
   let sqH ← RingMem.loadSqHeadAcquire
   let cqT ← RingMem.loadCqTailAcquire
   return {
-    sqGeom    := sqG
-    cqGeom    := cqG
+    sqGeometry    := sqG
+    cqGeometry    := cqG
     sqHead    := sqH
     sqTail    := sqH
-    sqPubTail := sqH
+    sqPublishedTail := sqH
     cqHead    := cqT
     cqTail    := cqT
   }
 
 /-- Number of SQEs written locally since the last `store_release(sq_tail)`. -/
-def pendingSubmit (s : RingState) : UInt32 := s.sqTail - s.sqPubTail
+def pendingSubmit (s : RingState) : UInt32 := s.sqTail - s.sqPublishedTail
 
 /-- Cached free SQ slots available to userspace. -/
 def cachedSqFree (s : RingState) : Nat :=
-  s.sqGeom.cap - RingGeom.liveCount s.sqHead s.sqTail
+  s.sqGeometry.cap - RingGeometry.liveCount s.sqHead s.sqTail
 
 /-- Cached unread CQEs available to userspace. -/
 def cachedCqReady (s : RingState) : Nat :=
-  RingGeom.liveCount s.cqHead s.cqTail
+  RingGeometry.liveCount s.cqHead s.cqTail
 
 /--
   Try to enqueue an SQE into the Submission Queue.
@@ -114,7 +114,7 @@ def submitAndWait {m : Type → Type} [Monad m] [RingMem m]
   let mut st := s
   if toSubmit > 0 then
     RingMem.storeSqTailRelease st.sqTail
-    st := { st with sqPubTail := st.sqTail }
+    st := { st with sqPublishedTail := st.sqTail }
   let sqFlags ← RingMem.loadSqFlagsAcquire
   let cqOverflow := (sqFlags &&& SqFlags.cqOverflow) != 0
   let needWakeup := sqpoll && ((sqFlags &&& SqFlags.needWakeup) != 0)

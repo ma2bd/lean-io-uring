@@ -25,7 +25,7 @@ namespace Uring
 /-- Internal mutable state of a single-domain SPSC `io_uring` reactor. -/
 structure ReactorState where
   /-- Core ring engine mapping in-flight tokens to completion callbacks. -/
-  eng            : CoreEngine (RawCqe → IO Unit)
+  engine            : CoreEngine (RawCqe → IO Unit)
   /-- Registered page-aligned pinned fixed-buffer pool (`IORING_REGISTER_BUFFERS`). -/
   pool           : RegionPool
   /-- FIFO queue of runnable cooperative fiber continuations. -/
@@ -52,13 +52,13 @@ structure Reactor where
 -/
 structure UringM (α : Type) where
   /-- CPS runner taking the active `Reactor` and a result/error continuation. -/
-  runK : Reactor → (Except IO.Error α → IO Unit) → IO Unit
+  runCont : Reactor → (Except IO.Error α → IO Unit) → IO Unit
 
 instance : Monad UringM where
   pure a := ⟨fun _ k => k (.ok a)⟩
   bind ma f := ⟨fun r k =>
-    ma.runK r fun
-      | .ok a    => (f a).runK r k
+    ma.runCont r fun
+      | .ok a    => (f a).runCont r k
       | .error e => k (.error e)⟩
 
 instance : MonadLift IO UringM where
@@ -72,9 +72,9 @@ instance : MonadLift IO UringM where
 instance : MonadExcept IO.Error UringM where
   throw e := ⟨fun _ k => k (.error e)⟩
   tryCatch ma handler := ⟨fun r k =>
-    ma.runK r fun
+    ma.runCont r fun
       | .ok a    => k (.ok a)
-      | .error e => (handler e).runK r k⟩
+      | .error e => (handler e).runCont r k⟩
 
 namespace Reactor
 
@@ -149,28 +149,28 @@ def readSlotBytes (r : Reactor) (s : SlotId) (len : UInt32) (offset : UInt32 := 
   Submit a `CoreOp` to the reactor's `CoreEngine`, flushing the SQ ring if needed
   or parking on `submitWaiters` when the CQ admission bound is temporarily full.
   Calls `onToken` once assigned a generational token, and invokes `onDone` with
-  the matching `RawCqe` (after reclaiming `bufSlot` back to `userOwned`).
+  the matching `RawCqe` (after reclaiming `bufferSlot` back to `userOwned`).
 -/
-partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
+partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId)
     (onToken : UInt64 → IO Unit) (onDone : Except IO.Error RawCqe → IO Unit)
     (sqeFlags : UInt8 := SqeFlags.none) : IO Unit := do
   let st ← r.state.get
   -- If SQ is locally full, flush without blocking first to make room
-  let mut eng := st.eng
-  if eng.ring.cachedSqFree == 0 then
-    match ← LinuxM.exec r.ring (eng.flush 0) with
-    | .ok (_, eng') => eng := eng'
+  let mut engine := st.engine
+  if engine.ring.cachedSqFree == 0 then
+    match ← LinuxM.exec r.ring (engine.flush 0) with
+    | .ok (_, engine') => engine := engine'
     | .error e =>
       onDone (.error (IO.userError s!"Reactor flush failed: {e}"))
       return
   -- If CQ admission bound or table is full, park until a CQE is reaped
-  if eng.inFlightCount ≥ eng.ring.cqGeom.cap || eng.ring.cachedSqFree == 0 then
+  if engine.inFlightCount ≥ engine.ring.cqGeometry.cap || engine.ring.cachedSqFree == 0 then
     r.state.modify fun s =>
-      { s with eng := eng, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufSlot onToken onDone sqeFlags) }
+      { s with engine := engine, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufferSlot onToken onDone sqeFlags) }
     return
   -- Wrap completion callback to automatically reclaim pinned slot ownership
   let cb : RawCqe → IO Unit := fun cqe => do
-    if let some slot := bufSlot then
+    if let some slot := bufferSlot then
       let reclaimRes : Except String Unit ← r.state.modifyGet fun s =>
         match s.pool.reclaimFromKernel slot cqe.userData with
         | .ok pool' => (.ok (), { s with pool := pool' })
@@ -179,20 +179,20 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufSlot : Option SlotId)
       | .error e => onDone (.error (IO.userError e)); return
       | .ok () => pure ()
     onDone (.ok cqe)
-  match ← LinuxM.exec r.ring (eng.submitOp op cb bufSlot sqeFlags) with
+  match ← LinuxM.exec r.ring (engine.submitOp op cb bufferSlot sqeFlags) with
   | .error e =>
-    r.state.modify fun s => { s with eng := eng }
+    r.state.modify fun s => { s with engine := engine }
     onDone (.error (IO.userError s!"Reactor submitOp failed: {e}"))
-  | .ok (tok, eng') =>
+  | .ok (tok, engine') =>
     let mut pool := st.pool
-    if let some slot := bufSlot then
+    if let some slot := bufferSlot then
       match pool.markInFlight slot tok with
       | .ok pool' => pool := pool'
       | .error e =>
-        r.state.modify fun s => { s with eng := eng' }
+        r.state.modify fun s => { s with engine := engine' }
         onDone (.error (IO.userError e))
         return
-    r.state.modify fun s => { s with eng := eng', pool := pool }
+    r.state.modify fun s => { s with engine := engine', pool := pool }
     onToken tok
 
 /--
@@ -206,14 +206,14 @@ partial def submitLinkedPair (r : Reactor)
     (op2 : CoreOp) (slot2 : Option SlotId)
     (onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit) : IO Unit := do
   let st ← r.state.get
-  let mut eng := st.eng
-  if eng.ring.cachedSqFree < 2 then
-    match ← LinuxM.exec r.ring (eng.flush 0) with
-    | .ok (_, eng') => eng := eng'
+  let mut engine := st.engine
+  if engine.ring.cachedSqFree < 2 then
+    match ← LinuxM.exec r.ring (engine.flush 0) with
+    | .ok (_, engine') => engine := engine'
     | .error e => onDone (.error (IO.userError s!"Reactor flush failed: {e}")); return
-  if eng.inFlightCount + 2 > eng.ring.cqGeom.cap || eng.ring.cachedSqFree < 2 then
+  if engine.inFlightCount + 2 > engine.ring.cqGeometry.cap || engine.ring.cachedSqFree < 2 then
     r.state.modify fun s =>
-      { s with eng := eng, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone) }
+      { s with engine := engine, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone) }
     return
   let cqe1Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
   let cqe2Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
@@ -234,14 +234,14 @@ partial def submitLinkedPair (r : Reactor)
     reclaim slot2 cqe.userData
     cqe2Ref.set (some cqe)
     finishIfBoth
-  match ← LinuxM.exec r.ring (eng.submitOp op1 cb1 slot1 (flags1 ||| SqeFlags.ioLink)) with
+  match ← LinuxM.exec r.ring (engine.submitOp op1 cb1 slot1 (flags1 ||| SqeFlags.ioLink)) with
   | .error e =>
-    r.state.modify fun s => { s with eng := eng }
+    r.state.modify fun s => { s with engine := engine }
     onDone (.error (IO.userError s!"submitLinkedPair op1 failed: {e}"))
   | .ok (tok1, eng1) =>
     match ← LinuxM.exec r.ring (eng1.submitOp op2 cb2 slot2 SqeFlags.none) with
     | .error e =>
-      r.state.modify fun s => { s with eng := eng1 }
+      r.state.modify fun s => { s with engine := eng1 }
       onDone (.error (IO.userError s!"submitLinkedPair op2 failed: {e}"))
     | .ok (tok2, eng2) =>
       let mut pool := st.pool
@@ -249,29 +249,29 @@ partial def submitLinkedPair (r : Reactor)
         if let .ok p' := pool.markInFlight s1 tok1 then pool := p'
       if let some s2 := slot2 then
         if let .ok p' := pool.markInFlight s2 tok2 then pool := p'
-      r.state.modify fun s => { s with eng := eng2, pool := pool }
+      r.state.modify fun s => { s with engine := eng2, pool := pool }
 
 /-- Issue an `IORING_OP_ASYNC_CANCEL` targeting an in-flight token `tok` (best-effort). -/
 def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
   let st ← r.state.get
-  match st.eng.table.lookup tok with
+  match st.engine.table.lookup tok with
   | none => pure () -- already completed
   | some entry =>
     if entry.cancelling then return
     let noopCb : RawCqe → IO Unit := fun _ => pure ()
-    let mut eng := st.eng
-    if eng.ring.cachedSqFree == 0 then
-      match ← LinuxM.exec r.ring (eng.flush 0) with
-      | .ok (_, eng') => eng := eng'
+    let mut engine := st.engine
+    if engine.ring.cachedSqFree == 0 then
+      match ← LinuxM.exec r.ring (engine.flush 0) with
+      | .ok (_, engine') => engine := engine'
       | .error _ => return
-    match ← LinuxM.exec r.ring (eng.submitCancel tok noopCb) with
+    match ← LinuxM.exec r.ring (engine.submitCancel tok noopCb) with
     | .error _ => pure ()
-    | .ok (_, eng') =>
+    | .ok (_, engine') =>
       let mut pool := st.pool
-      if let some slot := entry.bufSlot then
+      if let some slot := entry.bufferSlot then
         if let .ok pool' := pool.markCancelling slot tok then
           pool := pool'
-      r.state.modify fun s => { s with eng := eng', pool := pool }
+      r.state.modify fun s => { s with engine := engine', pool := pool }
 
 /--
   Submit a multishot `CoreOp` (e.g. `IORING_ACCEPT_MULTISHOT`).
@@ -282,15 +282,15 @@ def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
 def submitMultishot (r : Reactor) (op : CoreOp) (onEvent : RawCqe → IO Unit)
     (sqeFlags : UInt8 := SqeFlags.none) : IO UInt64 := do
   let st ← r.state.get
-  let mut eng := st.eng
-  if eng.ring.cachedSqFree == 0 then
-    match ← LinuxM.exec r.ring (eng.flush 0 r.sqpoll) with
-    | .ok (_, eng') => eng := eng'
+  let mut engine := st.engine
+  if engine.ring.cachedSqFree == 0 then
+    match ← LinuxM.exec r.ring (engine.flush 0 r.sqpoll) with
+    | .ok (_, engine') => engine := engine'
     | .error e => throw (IO.userError s!"submitMultishot flush failed: {e}")
-  match ← LinuxM.exec r.ring (eng.submitOp op onEvent none sqeFlags) with
+  match ← LinuxM.exec r.ring (engine.submitOp op onEvent none sqeFlags) with
   | .error e => throw (IO.userError s!"submitMultishot failed: {e}")
-  | .ok (tok, eng') =>
-    r.state.modify fun s => { s with eng := eng' }
+  | .ok (tok, engine') =>
+    r.state.modify fun s => { s with engine := engine' }
     return tok
 
 /--
@@ -300,19 +300,19 @@ def submitMultishot (r : Reactor) (op : CoreOp) (onEvent : RawCqe → IO Unit)
 -/
 def run (action : UringM α)
     (entries : UInt32 := 64)
-    (bufSlots : UInt32 := 32)
-    (bufSize : UInt32 := 65536)
+    (bufferSlots : UInt32 := 32)
+    (bufferSize : UInt32 := 65536)
     (setupFlags : UInt32 := SetupFlags.none) : IO α := do
   let sqpoll := (setupFlags &&& SetupFlags.sqpoll) != 0
   let ring ← LinuxRing.openRing entries setupFlags
-  let mut pool ← RegionPool.create bufSlots bufSize
+  let mut pool ← RegionPool.create bufferSlots bufferSize
   pool ← pool.register ring
   let eng0 ← LinuxM.exec ring (CoreEngine.init (α := RawCqe → IO Unit))
-  let stRef ← IO.mkRef ({ eng := eng0, pool := pool } : ReactorState)
+  let stRef ← IO.mkRef ({ engine := eng0, pool := pool } : ReactorState)
   let reactor : Reactor := { ring := ring, state := stRef, sqpoll := sqpoll }
 
   let resultRef : IO.Ref (Option (Except IO.Error α)) ← IO.mkRef none
-  reactor.enqueueReady (action.runK reactor fun res => resultRef.set (some res))
+  reactor.enqueueReady (action.runCont reactor fun res => resultRef.set (some res))
 
   try
     let mut running := true
@@ -320,14 +320,14 @@ def run (action : UringM α)
       let _ ← reactor.drainReady
       let st ← stRef.get
       let done? ← resultRef.get
-      if done?.isSome && st.eng.inFlightCount == 0 && st.readyQueue.isEmpty then
+      if done?.isSome && st.engine.inFlightCount == 0 && st.readyQueue.isEmpty then
         running := false
-      else if st.eng.inFlightCount == 0 && st.readyQueue.isEmpty then
+      else if st.engine.inFlightCount == 0 && st.readyQueue.isEmpty then
         -- Deadlock / stall safety guard
         throw (IO.userError "Reactor stalled: root fiber did not complete and no I/O is in flight")
       else
         let minComplete : UInt32 := if st.readyQueue.isEmpty then 1 else 0
-        match ← LinuxM.exec ring (st.eng.flush minComplete sqpoll) with
+        match ← LinuxM.exec ring (st.engine.flush minComplete sqpoll) with
         | .error e => throw (IO.userError s!"Reactor.run flush failed: {e}")
         | .ok (_, eng1) =>
           match ← LinuxM.exec ring eng1.reapAll with
@@ -335,7 +335,7 @@ def run (action : UringM α)
           | .ok (comps, eng2) =>
             let waiters ← stRef.modifyGet fun s =>
               let woken := s.submitWaiters
-              (woken, { s with eng := eng2, submitWaiters := #[] })
+              (woken, { s with engine := eng2, submitWaiters := #[] })
             for c in comps do
               reactor.enqueueReady (c.entry.payload c.cqe)
             for w in waiters do
@@ -343,7 +343,7 @@ def run (action : UringM α)
   finally
     -- Drain any stray in-flight ops before unregistering buffers and closing the ring
     let stFinal ← stRef.get
-    if stFinal.eng.inFlightCount == 0 then
+    if stFinal.engine.inFlightCount == 0 then
       let poolUnreg ← stFinal.pool.unregister ring
       poolUnreg.destroy
     ring.close
@@ -366,23 +366,23 @@ def yield : UringM Unit := ⟨fun r k => r.enqueueReady (k (.ok ()))⟩
 /-- Execute `f` with an exclusively-owned pinned buffer slot, releasing it on normal or error exit. -/
 def withSlot (f : SlotId → UringM α) : UringM α := ⟨fun r k =>
   r.acquireSlot fun slot =>
-    (f slot).runK r fun res => do
+    (f slot).runCont r fun res => do
       r.releaseSlot slot
       k res⟩
 
 /-- Submit a `CoreOp` and suspend the current fiber until its CQE arrives. -/
-def submitOp (op : CoreOp) (bufSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
+def submitOp (op : CoreOp) (bufferSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
     UringM RawCqe := ⟨fun r k =>
-  r.submitCoreOp op bufSlot (fun _ => pure ()) k sqeFlags⟩
+  r.submitCoreOp op bufferSlot (fun _ => pure ()) k sqeFlags⟩
 
 /-- Submit a `CoreOp` and assert a non-negative CQE result (retrying `-EINTR` automatically). -/
-partial def submitChecked (op : CoreOp) (bufSlot : Option SlotId := none)
+partial def submitChecked (op : CoreOp) (bufferSlot : Option SlotId := none)
     (sqeFlags : UInt8 := SqeFlags.none) : UringM Int32 := do
-  let cqe ← submitOp op bufSlot sqeFlags
+  let cqe ← submitOp op bufferSlot sqeFlags
   if cqe.isOk then
     return cqe.res
   else if cqe.errno? == some Errno.eintr then
-    submitChecked op bufSlot sqeFlags
+    submitChecked op bufferSlot sqeFlags
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
 
@@ -424,7 +424,7 @@ def submitWithTimeout (op : CoreOp) (opSlot : Option SlotId) (timeoutMs : UInt64
       r'.submitLinkedPair op opSlot sqeFlags (.linkTimeout tsAddr 0) (some tsSlot) k⟩
 
 /-- Get the fixed slot size (bytes) of the reactor's registered buffer pool. -/
-def bufSlotSize : UringM UInt32 := do
+def bufferSlotSize : UringM UInt32 := do
   let r ← getReactor
   r.slotSize
 
@@ -466,7 +466,7 @@ def cancelAll (sw : Switch) : IO Unit := do
     sw.reactor.cancelToken tok
 
 /-- Submit a `CoreOp` bound to `sw`: automatically tracked for cancellation on switch abort. -/
-def submitOp (sw : Switch) (op : CoreOp) (bufSlot : Option SlotId := none) : UringM RawCqe := ⟨fun r k => do
+def submitOp (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none) : UringM RawCqe := ⟨fun r k => do
   let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
   let onToken : UInt64 → IO Unit := fun tok => do
     tokRef.set (some tok)
@@ -479,15 +479,15 @@ def submitOp (sw : Switch) (op : CoreOp) (bufSlot : Option SlotId := none) : Uri
       sw.state.modify fun s =>
         { s with activeTokens := s.activeTokens.filter (· != tok) }
     k res
-  r.submitCoreOp op bufSlot onToken onDone⟩
+  r.submitCoreOp op bufferSlot onToken onDone⟩
 
 /-- Submit a `CoreOp` bound to `sw`, retrying `-EINTR` and failing on negative errno. -/
-partial def submitChecked (sw : Switch) (op : CoreOp) (bufSlot : Option SlotId := none) : UringM Int32 := do
-  let cqe ← sw.submitOp op bufSlot
+partial def submitChecked (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none) : UringM Int32 := do
+  let cqe ← sw.submitOp op bufferSlot
   if cqe.isOk then
     return cqe.res
   else if cqe.errno? == some Errno.eintr then
-    sw.submitChecked op bufSlot
+    sw.submitChecked op bufferSlot
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
 
@@ -498,7 +498,7 @@ partial def submitChecked (sw : Switch) (op : CoreOp) (bufSlot : Option SlotId :
 -/
 def fork (sw : Switch) (child : UringM Unit) : UringM Unit := ⟨fun r k => do
   sw.state.modify fun s => { s with pendingFibers := s.pendingFibers + 1 }
-  r.enqueueReady (child.runK r fun res => do
+  r.enqueueReady (child.runCont r fun res => do
     let mut triggerCancel := false
     let wake? ← sw.state.modifyGet fun s =>
       let pend' := s.pendingFibers - 1

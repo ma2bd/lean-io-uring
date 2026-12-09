@@ -60,14 +60,14 @@ Then open <http://127.0.0.1:8000/>.
 |---|---|
 | `c/uring_shim.c` | Minimal trusted C shim: raw `io_uring_*` syscalls, `mmap`, C11 acquire/release atomics, pinned arena, POSIX fd/socket helpers |
 | `c/abi_check.c` | Compile-time `_Static_assert` checks against `<linux/io_uring.h>` |
-| `Uring/ABI.lean` | Power-of-two `RingGeom`, opcodes, generational `UserData`, 64B `RawSqe`, 16B `RawCqe` |
+| `Uring/ABI.lean` | Power-of-two `RingGeometry`, opcodes, generational `UserData`, 64B `RawSqe`, 16B `RawCqe` |
 | `Uring/RingMem.lean` | `RingMem` monadic boundary + generic SPSC `RingState` |
 | `Uring/Sim.lean` | Pure kernel simulator (`FIFO`, adversarial `LIFO`, `IORING_FEAT_NODROP` CQ overflow) |
-| `Uring/FFI.lean` | Lean FFI bindings (`RawRing`, `RawRegion`, `RawBufRing`, `LinuxRing`, `IORING_SETUP_SQPOLL`, `SO_REUSEPORT`) |
+| `Uring/FFI.lean` | Lean FFI bindings (`RawRing`, `RawRegion`, `RawBufferRing`, `LinuxRing`, `IORING_SETUP_SQPOLL`, `SO_REUSEPORT`) |
 | `Uring/Region.lean` | Pinned fixed-buffer `RegionState` / `RegionPool` ownership state machine |
-| `Uring/Core.lean` | Typed `CoreOp` (incl. `openat`, `timeout`, `linkTimeout`, multishot `accept`, `recvBufRing`), generational `InFlightTable` (`peek` + ABA prevention), `CoreEngine` |
+| `Uring/Core.lean` | Typed `CoreOp` (incl. `openat`, `timeout`, `linkTimeout`, multishot `accept`, `recvBufferRing`), generational `InFlightTable` (`peek` + ABA prevention), `CoreEngine` |
 | `Uring/Runtime.lean` | Single-domain SPSC cooperative `Reactor`, `UringM` (`sleepMs`, `submitWithTimeout`, multishot), structured concurrency `Switch` |
-| `Uring/Flow.lean` | Eio-style `File` (incl. async `openat`), `Socket`, `Listener` (incl. `acceptMultishot`), `BufRing`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
+| `Uring/Flow.lean` | Eio-style `File` (incl. async `openat`), `Socket`, `Listener` (incl. `acceptMultishot`), `BufferRing`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
 | `Uring/Async.lean` | `AsyncRing` multi-threaded `IO.Promise` / `Task` bridge via Linux `eventfd` |
 | `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T9** (`Proofs`, `Ownership`, `Multishot`), and executable `RingState` + `CoreEngine` refinement (`ExecBridge`) |
 | `examples/` | Standalone demos: `urcp` (parallel file copy + async `openat` `--many`) and `http_echo` (multi-core `SO_REUSEPORT` + `--multishot` HTTP/1.1 server) |
@@ -103,7 +103,7 @@ intentional architectural deviations:
    Passing raw Lean `ByteArray` pointers directly into asynchronous kernel DMA conflicts with both Perceus in-place reuse (`lean_is_exclusive`) and asynchronous cancellation (`IORING_OP_ASYNC_CANCEL` does not reclaim a buffer until the *original* operation's CQE drains). Modeling every pinned slot explicitly as `free → userOwned → kernelInFlight → cancelling → userOwned` (`Uring/Region.lean`) paired with 64-bit generational `user_data` tokens solved both DMA aliasing and ABA collisions and proved directly verifiable (`T5a–T5g`, `T7`).
 
 4. **Non-SC Release-Acquire verification is compact under View Semantics:**
-   Representing C11 acquire/release with per-slot timestamped write histories (`SlotHist`) and per-agent visibility views (`SlotView`) in `Uring/Spec/RAView.lean` (~350 LoC) sufficed to prove both positive visibility (`T3`, zero stale reads) and a mechanized negative counterexample (`relaxed_sq_tail_loses_visibility`) demonstrating that downgrading `store_release(sq_tail)` to a relaxed store genuinely loses visibility.
+   Representing C11 acquire/release with per-slot timestamped write histories (`SlotHistory`) and per-agent visibility views (`SlotView`) in `Uring/Spec/RAView.lean` (~350 LoC) sufficed to prove both positive visibility (`T3`, zero stale reads) and a mechanized negative counterexample (`relaxed_sq_tail_loses_visibility`) demonstrating that downgrading `store_release(sq_tail)` to a relaxed store genuinely loses visibility.
 
 5. **Real-world Lean 4.36 FFI & Linux `io_uring` lessons:**
    - Scaling `http_echo` to 4 workers hit Linux's default `8 MiB` `RLIMIT_MEMLOCK` ceiling on `IORING_REGISTER_BUFFERS` (`ENOMEM`), exposing a latent C FFI bug where passing `lean_box(0)` instead of C `NULL` to `lean_decode_io_error` segfaulted on error paths, as well as lazy `lean_register_external_class` thread races (fixed with `pthread_once`).

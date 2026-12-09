@@ -57,7 +57,7 @@ and adversarial `lifo` completion reordering as well as kernel-side CQ overflow 
 # Linux FFI backend
 
 `Uring/FFI.lean` binds `c/uring_shim.c` via Lean external classes (`RawRing`, `RawRegion`,
-`RawBufRing`). On Linux kernels ≥ 6.6 `LinuxRing.openRing` enables `IORING_SETUP_NO_SQARRAY`; on
+`RawBufferRing`). On Linux kernels ≥ 6.6 `LinuxRing.openRing` enables `IORING_SETUP_NO_SQARRAY`; on
 older kernels it initializes the legacy `sq_array` to the static identity permutation so the
 logical ring model is identical everywhere. Passing `sqpoll := true` enables kernel-side
 `IORING_SETUP_SQPOLL` polling.
@@ -66,7 +66,7 @@ logical ring model is identical everywhere. Passing `sqpoll := true` enables ker
 
 {docstring RawRegion}
 
-{docstring RawBufRing}
+{docstring RawBufferRing}
 
 {docstring LinuxRing}
 

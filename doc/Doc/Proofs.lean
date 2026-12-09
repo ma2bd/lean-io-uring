@@ -24,7 +24,7 @@ All theorems in this chapter are proved in 100% pure Lean 4 (`Uring/Spec/Modular
 # Modular 32-bit wrap-around lemmas (`Uring/Spec/Modular.lean`)
 
 Before reasoning about concurrency, we prove that wrapping `UInt32` arithmetic faithfully
-represents unbounded monotonic `Nat` cursors for every power-of-two `RingGeom`, even across the
+represents unbounded monotonic `Nat` cursors for every power-of-two `RingGeometry`, even across the
 `2^32 → 0` wrap-around boundary.
 
 {docstring liveCount_ofNat_eq}
@@ -66,7 +66,7 @@ release-acquire visibility dominance across every live SQ and CQ interval.
 
 # T3: Release-Acquire visibility (zero stale reads)
 
-{docstring SlotHist.canRead_ge_latest_unique}
+{docstring SlotHistory.canRead_ge_latest_unique}
 
 {docstring T3_kernel_consume_exact_sqe}
 
@@ -74,12 +74,12 @@ release-acquire visibility dominance across every live SQ and CQ interval.
 
 # T4: Forward simulation and exact-once submission conservation
 
-`SimRel` relates the weak-memory two-ring state (combining the live SQ window with `inKernel`,
+`SimRelation` relates the weak-memory two-ring state (combining the live SQ window with `inKernel`,
 and the live CQ window with the `IORING_FEAT_NODROP` `overflow` queue) to `AbstractState`.
 Every `RAStep` simulates zero or one `AbstractStep`s, yielding the headline conservation theorem:
 under the SPSC release-acquire discipline, no submission is ever lost, duplicated, or fabricated.
 
-{docstring SimRel}
+{docstring SimRelation}
 
 {docstring raStep_simulates}
 
@@ -100,9 +100,9 @@ Proved directly on the executable `RegionState` (`Uring/Region.lean`) and genera
 
 {docstring T5d_zero_inFlightCount_iff_no_kernel_slots}
 
-{docstring userData_pack_slotIdx}
+{docstring userData_pack_slotIndex}
 
-{docstring userData_pack_gen}
+{docstring userData_pack_generation}
 
 {docstring T5e_table_insert_complete_roundtrip}
 

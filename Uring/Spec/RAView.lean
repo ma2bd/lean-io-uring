@@ -9,7 +9,7 @@
     - Each agent (Userspace, Kernel) maintains a per-slot visibility view (`Fin cap → Nat`).
     - A non-atomic read by an agent with view `v` may non-deterministically return ANY
       historical write with timestamp `ts ≥ v slot`. Thus stale reads occur unless
-      proper acquire/release synchronization advances the reader's view to `latestTs`.
+      proper acquire/release synchronization advances the reader's view to `latestTimestamp`.
     - Atomic `store_release` snapshots the writer's view into the atomic index.
     - Atomic `load_acquire` merges (`max`) the released view into the reader's view.
     - Includes a mechanized negative theorem (`relaxed_sq_tail_loses_visibility`)
@@ -22,42 +22,42 @@ import Uring.Spec.Modular
 namespace Uring.Spec
 
 /-- Timestamped write history for a single shared ring slot (head is always latest write). -/
-structure SlotHist (α : Type) where
+structure SlotHistory (α : Type) where
   /-- Monotonic timestamp of the most recent non-atomic write to this slot. -/
-  latestTs  : Nat
+  latestTimestamp  : Nat
   /-- Value written by the most recent non-atomic write to this slot. -/
-  latestVal : α
+  latestValue : α
   /-- Previous `(timestamp, value)` writes that stale readers may still observe under weak memory. -/
   older     : List (Nat × α) := []
   deriving Repr
 
-namespace SlotHist
+namespace SlotHistory
 
-def init {α : Type} [Inhabited α] : SlotHist α :=
-  { latestTs := 0, latestVal := default, older := [] }
+def init {α : Type} [Inhabited α] : SlotHistory α :=
+  { latestTimestamp := 0, latestValue := default, older := [] }
 
-/-- Record a new non-atomic write at timestamp `latestTs + 1`. -/
-def write {α : Type} (h : SlotHist α) (v : α) : SlotHist α :=
-  { latestTs  := h.latestTs + 1
-    latestVal := v
-    older     := (h.latestTs, h.latestVal) :: h.older }
+/-- Record a new non-atomic write at timestamp `latestTimestamp + 1`. -/
+def write {α : Type} (h : SlotHistory α) (v : α) : SlotHistory α :=
+  { latestTimestamp  := h.latestTimestamp + 1
+    latestValue := v
+    older     := (h.latestTimestamp, h.latestValue) :: h.older }
 
 /-- All `(timestamp, value)` entries in this slot's history. -/
-def entries {α : Type} (h : SlotHist α) : List (Nat × α) :=
-  (h.latestTs, h.latestVal) :: h.older
+def entries {α : Type} (h : SlotHistory α) : List (Nat × α) :=
+  (h.latestTimestamp, h.latestValue) :: h.older
 
-/-- Timestamps in `older` are strictly less than `latestTs`. -/
-def WellFormed {α : Type} (h : SlotHist α) : Prop :=
-  ∀ p ∈ h.older, p.1 < h.latestTs
+/-- Timestamps in `older` are strictly less than `latestTimestamp`. -/
+def WellFormed {α : Type} (h : SlotHistory α) : Prop :=
+  ∀ p ∈ h.older, p.1 < h.latestTimestamp
 
-theorem WellFormed.init {α : Type} [Inhabited α] : (SlotHist.init (α := α)).WellFormed := by
+theorem WellFormed.init {α : Type} [Inhabited α] : (SlotHistory.init (α := α)).WellFormed := by
   intro p hp
   cases hp
 
-theorem WellFormed.write {α : Type} {h : SlotHist α} (hwf : h.WellFormed) (v : α) :
+theorem WellFormed.write {α : Type} {h : SlotHistory α} (hwf : h.WellFormed) (v : α) :
     (h.write v).WellFormed := by
   intro p hp
-  simp only [SlotHist.write, List.mem_cons] at hp ⊢
+  simp only [SlotHistory.write, List.mem_cons] at hp ⊢
   rcases hp with rfl | hmem
   · omega
   · have := hwf p hmem
@@ -68,16 +68,16 @@ theorem WellFormed.write {α : Type} {h : SlotHist α} (hwf : h.WellFormed) (v :
   An agent with visibility view `viewTs` may observe any entry `(ts, val)` in the slot's
   history whose timestamp satisfies `viewTs ≤ ts`.
 -/
-def CanRead {α : Type} (h : SlotHist α) (viewTs : Nat) (val : α) : Prop :=
+def CanRead {α : Type} (h : SlotHistory α) (viewTs : Nat) (val : α) : Prop :=
   ∃ ts, (ts, val) ∈ h.entries ∧ viewTs ≤ ts
 
 /--
   **Visibility Collapse Lemma:**
-  If a well-formed slot is read by an agent whose view has caught up to `latestTs`,
-  the ONLY value it can possibly observe is `latestVal` (no stale reads!).
+  If a well-formed slot is read by an agent whose view has caught up to `latestTimestamp`,
+  the ONLY value it can possibly observe is `latestValue` (no stale reads!).
 -/
-theorem canRead_latest_unique {α : Type} {h : SlotHist α} (hwf : h.WellFormed)
-    {val : α} (hRead : h.CanRead h.latestTs val) : val = h.latestVal := by
+theorem canRead_latest_unique {α : Type} {h : SlotHistory α} (hwf : h.WellFormed)
+    {val : α} (hRead : h.CanRead h.latestTimestamp val) : val = h.latestValue := by
   rcases hRead with ⟨ts, hMem, hGe⟩
   simp only [entries, List.mem_cons] at hMem
   rcases hMem with hEq | hOld
@@ -86,11 +86,11 @@ theorem canRead_latest_unique {α : Type} {h : SlotHist α} (hwf : h.WellFormed)
     omega
 
 /-- Stale read witness: with `viewTs = 0`, any older entry (including initial `default`) is readable. -/
-theorem canRead_zero_older {α : Type} {h : SlotHist α} {ts : Nat} {val : α}
+theorem canRead_zero_older {α : Type} {h : SlotHistory α} {ts : Nat} {val : α}
     (hOld : (ts, val) ∈ h.older) : h.CanRead 0 val :=
   ⟨ts, List.mem_cons_of_mem _ hOld, Nat.zero_le ts⟩
 
-end SlotHist
+end SlotHistory
 
 /-- Per-slot visibility view for an agent over a ring of capacity `cap`. -/
 abbrev SlotView (cap : Nat) := Fin cap → Nat
@@ -117,49 +117,49 @@ def merge {cap : Nat} (v₁ v₂ : SlotView cap) : SlotView cap :=
 end SlotView
 
 /-- Full shared-memory + userspace + kernel state under Release-Acquire View Semantics. -/
-structure RAWorld (sqGeom cqGeom : RingGeom) where
+structure RAWorld (sqGeometry cqGeometry : RingGeometry) where
   /-- Shared atomic `sq_head` cursor published by the kernel (`store_release`). -/
   sqHead             : Nat := 0
   /-- SQ visibility view released alongside `sqHead`. -/
-  sqHeadRelView      : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  sqHeadReleaseView      : SlotView sqGeometry.cap := SlotView.zero sqGeometry.cap
   /-- Shared atomic `sq_tail` cursor published by userspace (`store_release`). -/
-  sqPubTail          : Nat := 0
-  /-- SQ visibility view released alongside `sqPubTail`. -/
-  sqTailRelView      : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  sqPublishedTail          : Nat := 0
+  /-- SQ visibility view released alongside `sqPublishedTail`. -/
+  sqTailReleaseView      : SlotView sqGeometry.cap := SlotView.zero sqGeometry.cap
   /-- Shared atomic `cq_head` cursor published by userspace (`store_release`). -/
   cqHead             : Nat := 0
   /-- CQ visibility view released alongside `cqHead`. -/
-  cqHeadRelView      : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
+  cqHeadReleaseView      : SlotView cqGeometry.cap := SlotView.zero cqGeometry.cap
   /-- Shared atomic `cq_tail` cursor published by the kernel (`store_release`). -/
   cqTail             : Nat := 0
   /-- CQ visibility view released alongside `cqTail`. -/
-  cqTailRelView      : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
-  /-- Userspace-local SQ tail (may exceed `sqPubTail` during zero-syscall batching). -/
+  cqTailReleaseView      : SlotView cqGeometry.cap := SlotView.zero cqGeometry.cap
+  /-- Userspace-local SQ tail (may exceed `sqPublishedTail` during zero-syscall batching). -/
   userSqTail         : Nat := 0
   /-- Userspace cached view of kernel `sqHead` (updated via `load_acquire`). -/
   userCachedSqHead   : Nat := 0
   /-- Userspace cached view of kernel `cqTail` (updated via `load_acquire`). -/
   userCachedCqTail   : Nat := 0
   /-- Userspace per-slot SQ visibility view. -/
-  userSqView         : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  userSqView         : SlotView sqGeometry.cap := SlotView.zero sqGeometry.cap
   /-- Userspace per-slot CQ visibility view. -/
-  userCqView         : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
-  /-- Kernel cached view of userspace `sqPubTail` (updated via `load_acquire`). -/
+  userCqView         : SlotView cqGeometry.cap := SlotView.zero cqGeometry.cap
+  /-- Kernel cached view of userspace `sqPublishedTail` (updated via `load_acquire`). -/
   kernelCachedSqTail : Nat := 0
   /-- Kernel cached view of userspace `cqHead` (updated via `load_acquire`). -/
   kernelCachedCqHead : Nat := 0
   /-- Kernel per-slot SQ visibility view. -/
-  kernelSqView       : SlotView sqGeom.cap := SlotView.zero sqGeom.cap
+  kernelSqView       : SlotView sqGeometry.cap := SlotView.zero sqGeometry.cap
   /-- Kernel per-slot CQ visibility view. -/
-  kernelCqView       : SlotView cqGeom.cap := SlotView.zero cqGeom.cap
+  kernelCqView       : SlotView cqGeometry.cap := SlotView.zero cqGeometry.cap
   /-- SQEs consumed from the SQ ring and currently executing inside the kernel. -/
   inKernel           : List RawSqe := []
   /-- Completed CQEs buffered in the kernel's `IORING_FEAT_NODROP` overflow list. -/
   overflow           : List RawCqe := []
   /-- Shared non-atomic SQE ring slots with full write histories. -/
-  sqMem              : Fin sqGeom.cap → SlotHist RawSqe := fun _ => SlotHist.init
+  sqMem              : Fin sqGeometry.cap → SlotHistory RawSqe := fun _ => SlotHistory.init
   /-- Shared non-atomic CQE ring slots with full write histories. -/
-  cqMem              : Fin cqGeom.cap → SlotHist RawCqe := fun _ => SlotHist.init
+  cqMem              : Fin cqGeometry.cap → SlotHistory RawCqe := fun _ => SlotHistory.init
   /-- Ghost audit trail of all submitted `user_data` tokens. -/
   submitted          : List UInt64 := []
   /-- Ghost audit trail of all CQEs reaped by userspace. -/
@@ -167,21 +167,21 @@ structure RAWorld (sqGeom cqGeom : RingGeom) where
 
 namespace RAWorld
 
-def init (sqGeom cqGeom : RingGeom) : RAWorld sqGeom cqGeom := {}
+def init (sqGeometry cqGeometry : RingGeometry) : RAWorld sqGeometry cqGeometry := {}
 
 /-- Concrete 32-bit ring indices matching the C/Linux kernel shared memory layout. -/
 def concreteSqHead {sqG cqG} (w : RAWorld sqG cqG) : UInt32 := UInt32.ofNat w.sqHead
-def concreteSqTail {sqG cqG} (w : RAWorld sqG cqG) : UInt32 := UInt32.ofNat w.sqPubTail
+def concreteSqTail {sqG cqG} (w : RAWorld sqG cqG) : UInt32 := UInt32.ofNat w.sqPublishedTail
 def concreteCqHead {sqG cqG} (w : RAWorld sqG cqG) : UInt32 := UInt32.ofNat w.cqHead
 def concreteCqTail {sqG cqG} (w : RAWorld sqG cqG) : UInt32 := UInt32.ofNat w.cqTail
 
 /-- Helper: update a single slot in ring memory. -/
 def writeSqMem {sqG cqG} (w : RAWorld sqG cqG) (s : Fin sqG.cap) (sqe : RawSqe) :
-    Fin sqG.cap → SlotHist RawSqe :=
+    Fin sqG.cap → SlotHistory RawSqe :=
   fun i => if i = s then (w.sqMem s).write sqe else w.sqMem i
 
 def writeCqMem {sqG cqG} (w : RAWorld sqG cqG) (s : Fin cqG.cap) (cqe : RawCqe) :
-    Fin cqG.cap → SlotHist RawCqe :=
+    Fin cqG.cap → SlotHistory RawCqe :=
   fun i => if i = s then (w.cqMem s).write cqe else w.cqMem i
 
 end RAWorld
@@ -214,7 +214,7 @@ inductive RAEvent where
   Small-step operational semantics of the User ↔ Kernel SPSC `io_uring` protocol
   under Release-Acquire weak memory ordering.
 -/
-inductive RAStep {sqG cqG : RingGeom} :
+inductive RAStep {sqG cqG : RingGeometry} :
     RAWorld sqG cqG → RAEvent → RAWorld sqG cqG → Prop where
 
   /-- 1. Userspace executes `load_acquire(sq_head)` to discover reclaimed SQ slots. -/
@@ -222,7 +222,7 @@ inductive RAStep {sqG cqG : RingGeom} :
       RAStep w .userLoadSqHead {
         w with
         userCachedSqHead := w.sqHead
-        userSqView       := w.userSqView.merge w.sqHeadRelView
+        userSqView       := w.userSqView.merge w.sqHeadReleaseView
       }
 
   /-- 2. Userspace writes an SQE into its owned slot `userSqTail & sqMask`. -/
@@ -233,26 +233,26 @@ inductive RAStep {sqG cqG : RingGeom} :
         w with
         sqMem      := w.writeSqMem (sqG.slot (UInt32.ofNat w.userSqTail)) sqe
         userSqView := w.userSqView.update (sqG.slot (UInt32.ofNat w.userSqTail))
-                        ((w.sqMem (sqG.slot (UInt32.ofNat w.userSqTail))).latestTs + 1)
+                        ((w.sqMem (sqG.slot (UInt32.ofNat w.userSqTail))).latestTimestamp + 1)
         userSqTail := w.userSqTail + 1
         submitted  := sqe.userData :: w.submitted
       }
 
   /-- 3. Userspace executes `store_release(sq_tail, userSqTail)` to publish prepared SQEs. -/
   | userPublishSqTail {w : RAWorld sqG cqG}
-      (hPending : w.sqPubTail < w.userSqTail) :
+      (hPending : w.sqPublishedTail < w.userSqTail) :
       RAStep w .userPublishSqTail {
         w with
-        sqPubTail     := w.userSqTail
-        sqTailRelView := w.userSqView
+        sqPublishedTail     := w.userSqTail
+        sqTailReleaseView := w.userSqView
       }
 
   /-- 4. Kernel executes `load_acquire(sq_tail)` to acquire newly published SQEs. -/
   | kernelLoadSqTail {w : RAWorld sqG cqG} :
       RAStep w .kernelLoadSqTail {
         w with
-        kernelCachedSqTail := w.sqPubTail
-        kernelSqView       := w.kernelSqView.merge w.sqTailRelView
+        kernelCachedSqTail := w.sqPublishedTail
+        kernelSqView       := w.kernelSqView.merge w.sqTailReleaseView
       }
 
   /-- 5. Kernel reads SQE at `sqHead & sqMask` under its current view, moves it into `inKernel`,
@@ -264,7 +264,7 @@ inductive RAStep {sqG cqG : RingGeom} :
       RAStep w (.kernelConsumeSqe sqe) {
         w with
         sqHead        := w.sqHead + 1
-        sqHeadRelView := w.kernelSqView
+        sqHeadReleaseView := w.kernelSqView
         inKernel      := sqe :: w.inKernel
       }
 
@@ -284,7 +284,7 @@ inductive RAStep {sqG cqG : RingGeom} :
       RAStep w .kernelLoadCqHead {
         w with
         kernelCachedCqHead := w.cqHead
-        kernelCqView       := w.kernelCqView.merge w.cqHeadRelView
+        kernelCqView       := w.kernelCqView.merge w.cqHeadReleaseView
       }
 
   /-- 8. Kernel writes a ready CQE into its owned slot `cqTail & cqMask` and publishes
@@ -296,10 +296,10 @@ inductive RAStep {sqG cqG : RingGeom} :
         w with
         cqMem         := w.writeCqMem (cqG.slot (UInt32.ofNat w.cqTail)) cqe
         kernelCqView  := w.kernelCqView.update (cqG.slot (UInt32.ofNat w.cqTail))
-                           ((w.cqMem (cqG.slot (UInt32.ofNat w.cqTail))).latestTs + 1)
+                           ((w.cqMem (cqG.slot (UInt32.ofNat w.cqTail))).latestTimestamp + 1)
         cqTail        := w.cqTail + 1
-        cqTailRelView := w.kernelCqView.update (cqG.slot (UInt32.ofNat w.cqTail))
-                           ((w.cqMem (cqG.slot (UInt32.ofNat w.cqTail))).latestTs + 1)
+        cqTailReleaseView := w.kernelCqView.update (cqG.slot (UInt32.ofNat w.cqTail))
+                           ((w.cqMem (cqG.slot (UInt32.ofNat w.cqTail))).latestTimestamp + 1)
         overflow      := pre ++ post
       }
 
@@ -308,7 +308,7 @@ inductive RAStep {sqG cqG : RingGeom} :
       RAStep w .userLoadCqTail {
         w with
         userCachedCqTail := w.cqTail
-        userCqView       := w.userCqView.merge w.cqTailRelView
+        userCqView       := w.userCqView.merge w.cqTailReleaseView
       }
 
   /-- 10. Userspace reads CQE at `cqHead & cqMask` under its current view, records it
@@ -320,12 +320,12 @@ inductive RAStep {sqG cqG : RingGeom} :
       RAStep w (.userReapCqe cqe) {
         w with
         cqHead        := w.cqHead + 1
-        cqHeadRelView := w.userCqView
+        cqHeadReleaseView := w.userCqView
         reaped        := cqe :: w.reaped
       }
 
 /-- Reflexive-transitive reachability in the weak-memory SPSC ring LTS. -/
-inductive RAReach {sqG cqG : RingGeom} :
+inductive RAReach {sqG cqG : RingGeometry} :
     RAWorld sqG cqG → RAWorld sqG cqG → Prop where
   /-- Zero-step reachability (reflexivity). -/
   | refl (w : RAWorld sqG cqG) : RAReach w w
@@ -343,18 +343,18 @@ inductive RAReach {sqG cqG : RingGeom} :
   (`userData = 42`), losing the submission!
 -/
 
-/-- Buggy relaxed publish step: updates `sqPubTail` without releasing `userSqView`. -/
-def buggyRelaxedPublishSqTail {sqG cqG : RingGeom} (w : RAWorld sqG cqG) :
+/-- Buggy relaxed publish step: updates `sqPublishedTail` without releasing `userSqView`. -/
+def buggyRelaxedPublishSqTail {sqG cqG : RingGeometry} (w : RAWorld sqG cqG) :
     RAWorld sqG cqG :=
-  { w with sqPubTail := w.userSqTail }  -- BUG: sqTailRelView stays stale!
+  { w with sqPublishedTail := w.userSqTail }  -- BUG: sqTailReleaseView stays stale!
 
 /--
   **Negative Counterexample (Why Release/Acquire Fences Are Strictly Required):**
-  If userspace replaces `store_release(sq_tail)` with a `relaxed` store (updating `sqPubTail`
+  If userspace replaces `store_release(sq_tail)` with a `relaxed` store (updating `sqPublishedTail`
   without releasing `userSqView`), the kernel can legally observe a stale `default` SQE
   (`userData = 0`) instead of the submitted SQE (`userData = 42`), losing the submission.
 -/
-theorem relaxed_sq_tail_loses_visibility (sqG cqG : RingGeom) :
+theorem relaxed_sq_tail_loses_visibility (sqG cqG : RingGeometry) :
     let w0 := RAWorld.init sqG cqG
     let sqe := RawSqe.nop 42
     let s0 := sqG.slot (UInt32.ofNat 0)
@@ -368,11 +368,11 @@ theorem relaxed_sq_tail_loses_visibility (sqG cqG : RingGeom) :
     }
     -- Step 2: BUGGY relaxed store to sq_tail (no release fence!)
     let w2 := buggyRelaxedPublishSqTail w1
-    -- Step 3: Kernel does load_acquire(sq_tail), seeing sqPubTail = 1
+    -- Step 3: Kernel does load_acquire(sq_tail), seeing sqPublishedTail = 1
     let w3 : RAWorld sqG cqG := {
       w2 with
-      kernelCachedSqTail := w2.sqPubTail
-      kernelSqView       := w2.kernelSqView.merge w2.sqTailRelView
+      kernelCachedSqTail := w2.sqPublishedTail
+      kernelSqView       := w2.kernelSqView.merge w2.sqTailReleaseView
     }
     -- Under weak memory, kernel can read STALE default (userData = 0 ≠ 42)!
     w3.sqHead < w3.kernelCachedSqTail ∧
@@ -381,6 +381,6 @@ theorem relaxed_sq_tail_loses_visibility (sqG cqG : RingGeom) :
   refine ⟨by simp [buggyRelaxedPublishSqTail, RAWorld.init], ?_, by decide⟩
   refine ⟨0, ?_, by simp [buggyRelaxedPublishSqTail, RAWorld.init, SlotView.merge, SlotView.zero]⟩
   simp [buggyRelaxedPublishSqTail, RAWorld.init, RAWorld.writeSqMem,
-        SlotHist.write, SlotHist.init, SlotHist.entries]
+        SlotHistory.write, SlotHistory.init, SlotHistory.entries]
 
 end Uring.Spec

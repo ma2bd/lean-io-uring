@@ -20,9 +20,9 @@ inductive SimOrder where
 /-- Pure state of the simulated kernel + shared SQ/CQ rings. -/
 structure SimWorld where
   /-- Submission Queue power-of-two geometry. -/
-  sqGeom    : RingGeom
+  sqGeometry    : RingGeometry
   /-- Completion Queue power-of-two geometry. -/
-  cqGeom    : RingGeom
+  cqGeometry    : RingGeometry
   /-- Kernel-owned SQ head cursor. -/
   sqHead    : UInt32 := 0
   /-- Userspace-published SQ tail cursor. -/
@@ -45,11 +45,11 @@ structure SimWorld where
 
 namespace SimWorld
 
-def mkInit (sqGeom cqGeom : RingGeom) (order : SimOrder := .fifo) : SimWorld := {
-  sqGeom := sqGeom
-  cqGeom := cqGeom
-  sqes   := Array.replicate sqGeom.cap default
-  cqes   := Array.replicate cqGeom.cap default
+def init (sqGeometry cqGeometry : RingGeometry) (order : SimOrder := .fifo) : SimWorld := {
+  sqGeometry := sqGeometry
+  cqGeometry := cqGeometry
+  sqes   := Array.replicate sqGeometry.cap default
+  cqes   := Array.replicate cqGeometry.cap default
   order  := order
 }
 
@@ -63,9 +63,9 @@ def evalSqe (sqe : RawSqe) : RawCqe :=
 
 /-- Push a CQE into the CQ ring or into the kernel overflow list (NODROP semantics). -/
 def pushCqe (w : SimWorld) (cqe : RawCqe) : SimWorld :=
-  let live := RingGeom.liveCount w.cqHead w.cqTail
-  if live < w.cqGeom.cap then
-    let idx := (w.cqGeom.slot w.cqTail).val
+  let live := RingGeometry.liveCount w.cqHead w.cqTail
+  if live < w.cqGeometry.cap then
+    let idx := (w.cqGeometry.slot w.cqTail).val
     { w with
       cqes   := w.cqes.set! idx cqe
       cqTail := w.cqTail + 1 }
@@ -81,9 +81,9 @@ def flushOverflow (w : SimWorld) : SimWorld :=
     | 0, _ => world
     | _, [] => { world with sqFlags := world.sqFlags &&& (~~~SqFlags.cqOverflow) }
     | fuel' + 1, cqe :: rest =>
-      let live := RingGeom.liveCount world.cqHead world.cqTail
-      if live < world.cqGeom.cap then
-        let idx := (world.cqGeom.slot world.cqTail).val
+      let live := RingGeometry.liveCount world.cqHead world.cqTail
+      if live < world.cqGeometry.cap then
+        let idx := (world.cqGeometry.slot world.cqTail).val
         let world' := { world with
           cqes     := world.cqes.set! idx cqe
           cqTail   := world.cqTail + 1
@@ -95,14 +95,14 @@ def flushOverflow (w : SimWorld) : SimWorld :=
 
 /-- Kernel consumes up to `toSubmit` SQEs from `[sqHead, sqTail)` and produces CQEs. -/
 def kernelEnter (w : SimWorld) (toSubmit : UInt32) : UInt32 × SimWorld :=
-  let avail := RingGeom.liveCount w.sqHead w.sqTail
+  let avail := RingGeometry.liveCount w.sqHead w.sqTail
   let n := min toSubmit.toNat avail
   -- Consume n SQEs and advance sqHead
   let rec consume (world : SimWorld) (rem : Nat) (acc : List RawSqe) : SimWorld × List RawSqe :=
     match rem with
     | 0 => (world, acc)
     | rem' + 1 =>
-      let idx := (world.sqGeom.slot world.sqHead).val
+      let idx := (world.sqGeometry.slot world.sqHead).val
       let sqe := world.sqes[idx]!
       consume { world with sqHead := world.sqHead + 1 } rem' (sqe :: acc)
   let (w1, revSqes) := consume w n []
@@ -118,19 +118,19 @@ end SimWorld
 abbrev SimM := StateT SimWorld Id
 
 instance : RingMem SimM where
-  sqGeom := return (← get).sqGeom
-  cqGeom := return (← get).cqGeom
+  sqGeometry := return (← get).sqGeometry
+  cqGeometry := return (← get).cqGeometry
   loadSqHeadAcquire := return (← get).sqHead
   storeSqTailRelease v := modify fun w => { w with sqTail := v }
   loadSqFlagsAcquire := return (← get).sqFlags
   loadCqTailAcquire := return (← get).cqTail
   storeCqHeadRelease v := modify fun w => { w with cqHead := v }
   writeSqe slotIdx sqe := modify fun w =>
-    let idx := (w.sqGeom.slot slotIdx).val
+    let idx := (w.sqGeometry.slot slotIdx).val
     { w with sqes := w.sqes.set! idx sqe }
   readCqe slotIdx := do
     let w ← get
-    let idx := (w.cqGeom.slot slotIdx).val
+    let idx := (w.cqGeometry.slot slotIdx).val
     return w.cqes[idx]!
   enter toSubmit _minComplete _flags := do
     let w ← get

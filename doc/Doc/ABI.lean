@@ -24,17 +24,17 @@ power-of-two capacities `2^k` and exposes free-running `UInt32` head and tail in
 modulo `2^32`. Because `2^k` divides `2^32`, masking an index with `cap - 1` always lands in
 `Fin cap`.
 
-{docstring RingGeom}
+{docstring RingGeometry}
 
-{docstring RingGeom.cap}
+{docstring RingGeometry.cap}
 
-{docstring RingGeom.mask}
+{docstring RingGeometry.mask}
 
-{docstring RingGeom.slot}
+{docstring RingGeometry.slot}
 
-{docstring RingGeom.liveCount}
+{docstring RingGeometry.liveCount}
 
-{docstring RingGeom.ofEntries?}
+{docstring RingGeometry.ofEntries?}
 
 # Opcodes and entry layouts
 
@@ -61,6 +61,6 @@ generational token packing a 32-bit slot index and a 32-bit generation counter.
 
 {docstring UserData.pack}
 
-{docstring UserData.gen}
+{docstring UserData.generation}
 
-{docstring UserData.slotIdx}
+{docstring UserData.slotIndex}

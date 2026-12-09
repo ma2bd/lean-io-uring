@@ -206,7 +206,7 @@ theorem T8b_table_peek_preserves_multishot {α : Type}
       rcases hIns with ⟨hTokEq, hT1Eq⟩
       subst hTokEq; subst hT1Eq
       unfold InFlightTable.peek
-      rw [userData_pack_slotIdx, userData_pack_gen]
+      rw [userData_pack_slotIndex, userData_pack_generation]
       simp [hLt]
     · simp at hIns
 

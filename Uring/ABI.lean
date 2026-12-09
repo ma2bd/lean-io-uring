@@ -9,7 +9,7 @@
 namespace Uring
 
 /-- Power-of-two ring geometry (`cap = 2^log2Cap`, `1 ≤ log2Cap ≤ 15`, i.e. 2..32768). -/
-structure RingGeom where
+structure RingGeometry where
   /-- Base-2 logarithm of the ring capacity. -/
   log2Cap : Nat
   /-- Lower bound guaranteeing at least 2 slots. -/
@@ -18,32 +18,32 @@ structure RingGeom where
   hMax    : log2Cap ≤ 15
   deriving Repr, DecidableEq
 
-namespace RingGeom
+namespace RingGeometry
 
 /-- Ring capacity `2^log2Cap`. -/
-def cap (g : RingGeom) : Nat := 1 <<< g.log2Cap
+def cap (g : RingGeometry) : Nat := 1 <<< g.log2Cap
 
 /-- Bitmask `cap - 1` as a natural number. -/
-def maskNat (g : RingGeom) : Nat := g.cap - 1
+def maskNat (g : RingGeometry) : Nat := g.cap - 1
 
 /-- Bitmask `cap - 1` as a 32-bit unsigned integer for index masking. -/
-def mask (g : RingGeom) : UInt32 := UInt32.ofNat g.maskNat
+def mask (g : RingGeometry) : UInt32 := UInt32.ofNat g.maskNat
 
-theorem cap_pos (g : RingGeom) : 0 < g.cap := by
+theorem cap_pos (g : RingGeometry) : 0 < g.cap := by
   unfold cap
   have h : 1 <<< g.log2Cap = 2 ^ g.log2Cap := by
     simp [Nat.shiftLeft_eq]
   rw [h]
   exact Nat.two_pow_pos g.log2Cap
 
-theorem cap_le_max (g : RingGeom) : g.cap ≤ 32768 := by
+theorem cap_le_max (g : RingGeometry) : g.cap ≤ 32768 := by
   unfold cap
   have h : 1 <<< g.log2Cap = 2 ^ g.log2Cap := by simp [Nat.shiftLeft_eq]
   rw [h]
   have hle : 2 ^ g.log2Cap ≤ 2 ^ 15 := Nat.pow_le_pow_right (by decide) g.hMax
   exact Nat.le_trans hle (by decide)
 
-theorem mask_toNat (g : RingGeom) : g.mask.toNat = g.cap - 1 := by
+theorem mask_toNat (g : RingGeometry) : g.mask.toNat = g.cap - 1 := by
   unfold mask maskNat
   have hcap : g.cap ≤ 32768 := g.cap_le_max
   have hlt : g.cap - 1 < UInt32.size := by
@@ -52,7 +52,7 @@ theorem mask_toNat (g : RingGeom) : g.mask.toNat = g.cap - 1 := by
   simp [Nat.mod_eq_of_lt hlt]
 
 /-- Bitwise index into `[0, cap)`. Proved in-bounds with zero `sorry`. -/
-def slot (g : RingGeom) (idx : UInt32) : Fin g.cap :=
+def slot (g : RingGeometry) (idx : UInt32) : Fin g.cap :=
   ⟨(idx &&& g.mask).toNat, by
     have h1 : (idx &&& g.mask).toNat ≤ g.mask.toNat := by
       rw [UInt32.toNat_and]
@@ -64,10 +64,10 @@ def slot (g : RingGeom) (idx : UInt32) : Fin g.cap :=
 /-- Compute the number of live elements `(tail - head : UInt32).toNat`. -/
 def liveCount (head tail : UInt32) : Nat := (tail - head).toNat
 
-/-- Reconstruct a validated `RingGeom` from a kernel-reported power-of-two entry count. -/
-def ofEntries? (entries : UInt32) : Option RingGeom :=
+/-- Reconstruct a validated `RingGeometry` from a kernel-reported power-of-two entry count. -/
+def ofEntries? (entries : UInt32) : Option RingGeometry :=
   let n := entries.toNat
-  let rec find (k : Nat) : Option RingGeom :=
+  let rec find (k : Nat) : Option RingGeometry :=
     if hMin : 1 ≤ k then
       if hMax : k ≤ 15 then
         if (1 <<< k) == n then
@@ -80,7 +80,7 @@ def ofEntries? (entries : UInt32) : Option RingGeom :=
       none
   find 15
 
-end RingGeom
+end RingGeometry
 
 /-- Supported subset of Linux `io_uring` opcodes (checked by `c/abi_check.c`). -/
 inductive Opcode where
@@ -185,17 +185,17 @@ end Errno
 /-- Linux `AT_FDCWD` sentinel (`-100`) for `IORING_OP_OPENAT`. -/
 def atFdcwd : Int32 := -100
 
-/- Generational `user_data` packing: `(generation <<< 32) ||| slotIdx` prevents ABA collisions. -/
+/- Generational `user_data` packing: `(generation <<< 32) ||| slotIndex` prevents ABA collisions. -/
 namespace UserData
 /-- Pack a 32-bit generation counter and 32-bit slot index into a 64-bit `user_data` token. -/
-def pack (gen slotIdx : UInt32) : UInt64 :=
-  (gen.toUInt64 <<< 32) ||| slotIdx.toUInt64
+def pack (generation slotIndex : UInt32) : UInt64 :=
+  (generation.toUInt64 <<< 32) ||| slotIndex.toUInt64
 
 /-- Extract the upper 32-bit generation counter from a packed `user_data` token. -/
-def gen (ud : UInt64) : UInt32 := (ud >>> 32).toUInt32
+def generation (ud : UInt64) : UInt32 := (ud >>> 32).toUInt32
 
 /-- Extract the lower 32-bit slot index from a packed `user_data` token. -/
-def slotIdx (ud : UInt64) : UInt32 := ud.toUInt32
+def slotIndex (ud : UInt64) : UInt32 := ud.toUInt32
 end UserData
 
 /-- Logical model of the 64-byte `struct io_uring_sqe`. -/
@@ -219,7 +219,7 @@ structure RawSqe where
   /-- Opaque 64-bit generational completion token echoed back in the CQE. -/
   userData : UInt64 := 0
   /-- Registered fixed-buffer index (`IORING_REGISTER_BUFFERS`) or provided buffer group ID (`bgid`). -/
-  bufIndex : UInt16 := 0
+  bufferIndex : UInt16 := 0
   deriving Repr, DecidableEq, Inhabited
 
 namespace RawSqe

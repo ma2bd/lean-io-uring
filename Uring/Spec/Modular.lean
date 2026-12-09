@@ -3,7 +3,7 @@
 
   Theorem T1 (Boundedness & 32-Bit Modular Wrap-Around Safety):
   Proves that free-running `UInt32` ring cursors wrapping modulo 2^32 faithfully
-  implement unbounded monotonic `Nat` indices for any power-of-two `RingGeom`:
+  implement unbounded monotonic `Nat` indices for any power-of-two `RingGeometry`:
     1. `(UInt32.ofNat t - UInt32.ofNat h).toNat = t - h` whenever `h ≤ t ≤ h + cap`
        (even when `h < 2^32 ≤ t`!).
     2. `(g.slot (UInt32.ofNat n)).val = n % g.cap` (bitwise mask = modulo `cap`).
@@ -14,12 +14,12 @@ import Uring.ABI
 namespace Uring.Spec
 
 /-- `g.cap` equals `2 ^ g.log2Cap`. -/
-theorem cap_eq_two_pow (g : RingGeom) : g.cap = 2 ^ g.log2Cap := by
-  unfold RingGeom.cap
+theorem cap_eq_two_pow (g : RingGeometry) : g.cap = 2 ^ g.log2Cap := by
+  unfold RingGeometry.cap
   simp [Nat.shiftLeft_eq]
 
 /-- `g.cap` divides `UInt32.size` (`2^32`). -/
-theorem cap_dvd_uint32_size (g : RingGeom) : g.cap ∣ UInt32.size := by
+theorem cap_dvd_uint32_size (g : RingGeometry) : g.cap ∣ UInt32.size := by
   rw [cap_eq_two_pow]
   have hSize : UInt32.size = 2 ^ 32 := rfl
   rw [hSize]
@@ -27,7 +27,7 @@ theorem cap_dvd_uint32_size (g : RingGeom) : g.cap ∣ UInt32.size := by
   exact Nat.pow_dvd_pow 2 hLe
 
 /-- `g.cap` is strictly less than `UInt32.size`. -/
-theorem cap_lt_uint32_size (g : RingGeom) : g.cap < UInt32.size := by
+theorem cap_lt_uint32_size (g : RingGeometry) : g.cap < UInt32.size := by
   have hMax := g.cap_le_max
   have hSize : UInt32.size = 4294967296 := rfl
   omega
@@ -42,10 +42,10 @@ theorem uint32_toNat_ofNat (n : Nat) : (UInt32.ofNat n).toNat = n % UInt32.size 
   the concrete 32-bit wrapping subtraction `(UInt32.ofNat t - UInt32.ofNat h).toNat`
   equals the exact natural difference `t - h`, even across the `2^32` wrap-around boundary!
 -/
-theorem liveCount_ofNat_eq (g : RingGeom) {h t : Nat}
+theorem liveCount_ofNat_eq (g : RingGeometry) {h t : Nat}
     (hle : h ≤ t) (hbound : t - h ≤ g.cap) :
-    RingGeom.liveCount (UInt32.ofNat h) (UInt32.ofNat t) = t - h := by
-  unfold RingGeom.liveCount
+    RingGeometry.liveCount (UInt32.ofNat h) (UInt32.ofNat t) = t - h := by
+  unfold RingGeometry.liveCount
   have hLt : t - h < UInt32.size := Nat.lt_of_le_of_lt hbound (cap_lt_uint32_size g)
   have hSub : t = h + (t - h) := by omega
   rw [hSub, UInt32.toNat_sub, uint32_toNat_ofNat, uint32_toNat_ofNat]
@@ -75,7 +75,7 @@ theorem liveCount_ofNat_eq (g : RingGeom) {h t : Nat}
   yields `n % g.cap`—wrapping through `2^32` preserves the ring slot index
   because `g.cap` divides `2^32`.
 -/
-theorem slot_ofNat_val (g : RingGeom) (n : Nat) :
+theorem slot_ofNat_val (g : RingGeometry) (n : Nat) :
     (g.slot (UInt32.ofNat n)).val = n % g.cap := by
   change ((UInt32.ofNat n) &&& g.mask).toNat = n % g.cap
   rw [UInt32.toNat_and, g.mask_toNat, uint32_toNat_ofNat, cap_eq_two_pow]
@@ -90,7 +90,7 @@ theorem slot_ofNat_val (g : RingGeom) (n : Nat) :
   Two distinct indices `i ≠ j` in the same half-open window `[base, base + g.cap)`
   always map to distinct ring slots.
 -/
-theorem slot_inj_in_window (g : RingGeom) {base i j : Nat}
+theorem slot_inj_in_window (g : RingGeometry) {base i j : Nat}
     (hi1 : base ≤ i) (hi2 : i < base + g.cap)
     (hj1 : base ≤ j) (hj2 : j < base + g.cap)
     (hSlotEq : g.slot (UInt32.ofNat i) = g.slot (UInt32.ofNat j)) : i = j := by
@@ -119,7 +119,7 @@ theorem slot_inj_in_window (g : RingGeom) {base i j : Nat}
   For `h ≤ m` and `u ∈ [m, h + cap)`, any index `k ∈ [h, m)` and `u ∈ [m, h + cap)`
   map to **distinct** ring slots.
 -/
-theorem slot_disjoint_split (g : RingGeom) {h m k u : Nat}
+theorem slot_disjoint_split (g : RingGeometry) {h m k u : Nat}
     (hk1 : h ≤ k) (hk2 : k < m)
     (hu1 : m ≤ u) (hu2 : u < h + g.cap) :
     g.slot (UInt32.ofNat k) ≠ g.slot (UInt32.ofNat u) := by

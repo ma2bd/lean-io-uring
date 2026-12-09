@@ -58,8 +58,8 @@ private def runWorker (workerId port entries slots maxConns : Nat)
     (echoMode multishot sqpoll : Bool) : IO Nat := do
   let reqCounter ← IO.mkRef (0 : Nat)
   let setupFlags := if sqpoll then SetupFlags.sqpoll else SetupFlags.none
-  Reactor.run (entries := UInt32.ofNat entries) (bufSlots := UInt32.ofNat slots)
-      (bufSize := 4096) (setupFlags := setupFlags) do
+  Reactor.run (entries := UInt32.ofNat entries) (bufferSlots := UInt32.ofNat slots)
+      (bufferSize := 4096) (setupFlags := setupFlags) do
     Switch.run fun sw => do
       let listener ← Listener.bindLoopback sw (UInt16.ofNat port) 512
       if workerId == 0 then

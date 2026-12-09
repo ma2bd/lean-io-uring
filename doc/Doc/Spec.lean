@@ -43,18 +43,18 @@ conserved exactly once across `pending ⊎ completed ⊎ reaped`.
 # Tier 2: Weak-memory Release-Acquire view LTS
 
 To capture C11 `acquire`/`release` memory ordering faithfully without assuming Sequential
-Consistency, each shared SQE and CQE slot records a timestamped write history (`SlotHist`), and
+Consistency, each shared SQE and CQE slot records a timestamped write history (`SlotHistory`), and
 each agent (`User` and `Kernel`) maintains a per-slot visibility view (`SlotView`). A non-atomic
 read by an agent with view `viewTs` may non-deterministically observe *any* historical write with
 timestamp `≥ viewTs`.
 
-{docstring SlotHist}
+{docstring SlotHistory}
 
-{docstring SlotHist.WellFormed}
+{docstring SlotHistory.WellFormed}
 
-{docstring SlotHist.CanRead}
+{docstring SlotHistory.CanRead}
 
-{docstring SlotHist.canRead_latest_unique}
+{docstring SlotHistory.canRead_latest_unique}
 
 {docstring SlotView}
 
@@ -68,9 +68,9 @@ timestamp `≥ viewTs`.
 
 # Why release/acquire fences are strictly necessary
 
-Because `CanRead` permits stale reads whenever an agent's view lags behind `latestTs`, the model
+Because `CanRead` permits stale reads whenever an agent's view lags behind `latestTimestamp`, the model
 genuinely distinguishes `acquire`/`release` from `relaxed`. Replacing `store_release(sq_tail)`
-with a `relaxed` store (updating `sqPubTail` without publishing `userSqView`) allows the kernel
+with a `relaxed` store (updating `sqPublishedTail` without publishing `userSqView`) allows the kernel
 to read a stale `default` SQE (`userData = 0`) instead of the submitted SQE (`userData = 42`).
 
 {docstring buggyRelaxedPublishSqTail}

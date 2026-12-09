@@ -93,11 +93,11 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 
 {docstring Listener.acceptMultishot}
 
-{docstring BufRing}
+{docstring BufferRing}
 
-{docstring BufRing.create}
+{docstring BufferRing.create}
 
-{docstring BufRing.recvFrom}
+{docstring BufferRing.recvFrom}
 
 {docstring Flow.Source}
 

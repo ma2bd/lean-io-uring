@@ -89,14 +89,14 @@ def close (f : File) : UringM Unit := do
 def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
   let r ← UringM.getReactor
   let addr ← r.slotAddr slot
-  let res ← f.sw.submitChecked (.readFixed f.fd slot.toBufIndex addr len offset) (some slot)
+  let res ← f.sw.submitChecked (.readFixed f.fd slot.toBufferIndex addr len offset) (some slot)
   return res.toNatClampNeg
 
 /-- Zero-copy fixed-buffer positional write (`IORING_OP_WRITE_FIXED`) from a registered `SlotId`. -/
 def writeFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
   let r ← UringM.getReactor
   let addr ← r.slotAddr slot
-  let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufIndex addr len offset) (some slot)
+  let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufferIndex addr len offset) (some slot)
   return res.toNatClampNeg
 
 /-- Write the complete `[0, len)` slice of a registered `SlotId` at `offset`, handling short writes. -/
@@ -107,7 +107,7 @@ partial def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : 
   while written < len do
     let rem := len - written
     let addr := baseAddr + written.toUInt64
-    let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufIndex addr rem (offset + written.toUInt64)) (some slot)
+    let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufferIndex addr rem (offset + written.toUInt64)) (some slot)
     let n := res.toNatClampNeg.toUInt32
     if n == 0 then
       throw (IO.userError "File.writeFixedAllAt: unexpected 0-byte write")
@@ -265,7 +265,7 @@ def acceptMultishot (l : Listener) (clientSw : Switch) (maxConns : Nat := 0)
       let spawnAct : UringM Unit := do
         let sock ← Socket.attach clientSw clientFd
         clientSw.fork (onConn sock)
-      spawnAct.runK r fun _ => pure ()
+      spawnAct.runCont r fun _ => pure ()
       if maxConns > 0 && n ≥ maxConns && cqe.hasMore then
         if let some tok ← tokRef.get then
           r.cancelToken tok
@@ -294,48 +294,48 @@ def close (l : Listener) : UringM Unit := do
 end Listener
 
 /-- Provided Buffer Ring (`IORING_REGISTER_PBUF_RING`) attached to a `Switch`. -/
-structure BufRing where
+structure BufferRing where
   private mk ::
-  /-- Backing C `RawBufRing` mmap and descriptor table. -/
-  raw        : RawBufRing
+  /-- Backing C `RawBufferRing` mmap and descriptor table. -/
+  raw        : RawBufferRing
   /-- Buffer group identifier passed to `IOSQE_BUFFER_SELECT`. -/
   bgid       : UInt16
   /-- Byte capacity of each buffer entry in the ring. -/
-  bufSize    : UInt32
+  bufferSize : UInt32
   private sw : Switch
 
-namespace BufRing
+namespace BufferRing
 
 /-- Create and register a power-of-two provided buffer ring on the current reactor,
     automatically unregistering and unmapping it when `sw` closes. -/
-def create (sw : Switch) (entries : UInt32) (bufSize : UInt32) (bgid : UInt16 := 0) :
-    UringM BufRing := do
+def create (sw : Switch) (entries : UInt32) (bufferSize : UInt32) (bgid : UInt16 := 0) :
+    UringM BufferRing := do
   let r ← UringM.getReactor
-  let raw ← RawBufRing.create r.ring.raw entries bufSize bgid
-  let br : BufRing := ⟨raw, bgid, bufSize, sw⟩
-  sw.onRelease (do RawBufRing.destroy r.ring.raw raw)
+  let raw ← RawBufferRing.create r.ring.raw entries bufferSize bgid
+  let br : BufferRing := ⟨raw, bgid, bufferSize, sw⟩
+  sw.onRelease (do RawBufferRing.destroy r.ring.raw raw)
   return br
 
 /-- Zero-preallocation `IORING_OP_RECV` using `IOSQE_BUFFER_SELECT`: kernel selects a
     buffer `bid` from `br` only when data arrives. Returns empty `ByteArray` on peer EOF,
     otherwise copies out and immediately recycles `bid` back to the kernel. -/
-def recvFrom (br : BufRing) (sock : Socket) : UringM ByteArray := do
-  let cqe ← br.sw.submitOp (.recvBufRing sock.fd br.bgid 0 0) none
+def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
+  let cqe ← br.sw.submitOp (.recvBufferRing sock.fd br.bgid 0 0) none
   if !cqe.isOk then
-    throw (IO.userError s!"BufRing.recvFrom failed with res={cqe.res}")
+    throw (IO.userError s!"BufferRing.recvFrom failed with res={cqe.res}")
   let n := cqe.res.toNatClampNeg
   if n == 0 then
     if let some bid := cqe.bufferId? then
-      RawBufRing.recycle br.raw bid
+      RawBufferRing.recycle br.raw bid
     return ByteArray.empty
   match cqe.bufferId? with
-  | none => throw (IO.userError "BufRing.recvFrom: CQE missing IORING_CQE_F_BUFFER")
+  | none => throw (IO.userError "BufferRing.recvFrom: CQE missing IORING_CQE_F_BUFFER")
   | some bid =>
-    let bs ← RawBufRing.readBytes br.raw bid (UInt32.ofNat n)
-    RawBufRing.recycle br.raw bid
+    let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
+    RawBufferRing.recycle br.raw bid
     return bs
 
-end BufRing
+end BufferRing
 
 /-! ### Eio-Inspired Streaming Abstractions (`Flow.Source`, `Flow.Sink`, `Flow.copy`) -/
 
@@ -393,7 +393,7 @@ instance : Sink Socket where
 -/
 def copy [Source σ] [Sink τ] (src : σ) (dst : τ) : UringM UInt64 :=
   UringM.withSlot fun slot => do
-    let cap ← UringM.bufSlotSize
+    let cap ← UringM.bufferSlotSize
     let mut total : UInt64 := 0
     let mut eof := false
     while !eof do
@@ -416,7 +416,7 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
   let totalSize ← src.size
   dst.truncate totalSize
   if totalSize == 0 then return 0
-  let chunkSize := (← UringM.bufSlotSize).toUInt64
+  let chunkSize := (← UringM.bufferSlotSize).toUInt64
   let nextOffsetRef ← IO.mkRef (0 : UInt64)
   let workers := max 1 depth
   Switch.run fun sw => do
@@ -442,7 +442,7 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
               while got < want do
                 let rem := want - got
                 let res ← sw.submitChecked
-                  (.readFixed src.fd slot.toBufIndex (baseAddr + got.toUInt64) rem (pos + got.toUInt64))
+                  (.readFixed src.fd slot.toBufferIndex (baseAddr + got.toUInt64) rem (pos + got.toUInt64))
                   (some slot)
                 let n := res.toNatClampNeg.toUInt32
                 if n == 0 then

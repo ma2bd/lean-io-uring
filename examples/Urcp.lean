@@ -43,7 +43,7 @@ private def copyUringFile (srcPath dstPath : String) (depth chunkSize : Nat) (di
     IO UInt64 := do
   let entries : UInt32 := UInt32.ofNat (max 16 (depth * 2))
   let slots : UInt32 := UInt32.ofNat (max 4 depth)
-  Reactor.run (entries := entries) (bufSlots := slots) (bufSize := UInt32.ofNat chunkSize) do
+  Reactor.run (entries := entries) (bufferSlots := slots) (bufferSize := UInt32.ofNat chunkSize) do
     Switch.run fun sw => do
       let src ← File.openRead sw srcPath direct
       let dst ← File.openWrite sw dstPath direct
@@ -64,7 +64,7 @@ private def copyUringMany (srcDir dstDir : String) (count depth chunkSize : Nat)
   let slots : UInt32 := UInt32.ofNat (max 8 (depth * 2))
   let totalRef ← IO.mkRef (0 : UInt64)
   let nextIdxRef ← IO.mkRef (0 : Nat)
-  Reactor.run (entries := entries) (bufSlots := slots) (bufSize := UInt32.ofNat chunkSize) do
+  Reactor.run (entries := entries) (bufferSlots := slots) (bufferSize := UInt32.ofNat chunkSize) do
     Switch.run fun sw => do
       for _ in [:max 1 depth] do
         sw.fork do

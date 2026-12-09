@@ -46,7 +46,7 @@ theorem T5b_cancel_still_blocks_user_access {rs rs' : RegionState} {s : SlotId} 
   unfold RegionState.markCancelling at hCancel
   split at hCancel
   · rename_i hLt
-    cases hEq : rs.states[s.idx.toNat] with
+    cases hEq : rs.states[s.index.toNat] with
     | free => simp [hEq] at hCancel
     | userOwned => simp [hEq] at hCancel
     | cancelling _ => simp [hEq] at hCancel
@@ -55,7 +55,7 @@ theorem T5b_cancel_still_blocks_user_access {rs rs' : RegionState} {s : SlotId} 
       by_cases hTok : (t == tok) = true
       · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hCancel
         subst hCancel
-        have hState : ({ rs with states := rs.states.set s.idx.toNat (.cancelling tok) }).stateOf s =
+        have hState : ({ rs with states := rs.states.set s.index.toNat (.cancelling tok) }).stateOf s =
                       some (.cancelling tok) := by
           unfold RegionState.stateOf
           simp [hLt]
@@ -80,7 +80,7 @@ theorem T5c_reclaim_exact_token {rs rs' : RegionState} {s : SlotId} {tok : UInt6
   unfold RegionState.reclaimFromKernel at hRec
   split at hRec
   · rename_i hLt
-    cases hEq : rs.states[s.idx.toNat] with
+    cases hEq : rs.states[s.index.toNat] with
     | free => simp [hEq] at hRec
     | userOwned => simp [hEq] at hRec
     | kernelInFlight t =>
@@ -93,14 +93,14 @@ theorem T5c_reclaim_exact_token {rs rs' : RegionState} {s : SlotId} {tok : UInt6
         have hOld : rs.stateOf s = some (.kernelInFlight t) := by
           unfold RegionState.stateOf
           simp [hLt, hEq]
-        have hNew : ({ rs with states := rs.states.set s.idx.toNat .userOwned }).stateOf s =
+        have hNew : ({ rs with states := rs.states.set s.index.toNat .userOwned }).stateOf s =
                     some .userOwned := by
           unfold RegionState.stateOf
           simp [hLt]
         refine ⟨Or.inl hOld, hNew, ?_, ?_⟩
         · unfold RegionState.checkUserOwned; rw [hNew]
         · intro s' hNe
-          have hIdxNe : s.idx.toNat ≠ s'.idx.toNat := by
+          have hIdxNe : s.index.toNat ≠ s'.index.toNat := by
             intro hE
             apply hNe
             cases s; cases s'
@@ -119,14 +119,14 @@ theorem T5c_reclaim_exact_token {rs rs' : RegionState} {s : SlotId} {tok : UInt6
         have hOld : rs.stateOf s = some (.cancelling t) := by
           unfold RegionState.stateOf
           simp [hLt, hEq]
-        have hNew : ({ rs with states := rs.states.set s.idx.toNat .userOwned }).stateOf s =
+        have hNew : ({ rs with states := rs.states.set s.index.toNat .userOwned }).stateOf s =
                     some .userOwned := by
           unfold RegionState.stateOf
           simp [hLt]
         refine ⟨Or.inr hOld, hNew, ?_, ?_⟩
         · unfold RegionState.checkUserOwned; rw [hNew]
         · intro s' hNe
-          have hIdxNe : s.idx.toNat ≠ s'.idx.toNat := by
+          have hIdxNe : s.index.toNat ≠ s'.index.toNat := by
             intro hE
             apply hNe
             cases s; cases s'
@@ -138,11 +138,11 @@ theorem T5c_reclaim_exact_token {rs rs' : RegionState} {s : SlotId} {tok : UInt6
   · simp at hRec
 
 /-- Predicate: slot state is currently owned by the Linux kernel (`kernelInFlight` or `cancelling`). -/
-def isKernelOwned : BufState → Bool
+def isKernelOwned : BufferState → Bool
   | .kernelInFlight _ | .cancelling _ => true
   | .free | .userOwned => false
 
-private theorem foldl_kernel_count_eq (xs : List BufState) (acc : Nat) :
+private theorem foldl_kernel_count_eq (xs : List BufferState) (acc : Nat) :
     xs.foldl (fun a st => match st with | .kernelInFlight _ | .cancelling _ => a + 1 | _ => a) acc =
     acc + (xs.filter isKernelOwned).length := by
   induction xs generalizing acc with
@@ -188,7 +188,7 @@ def freeSlotCount (rs : RegionState) : Nat :=
 def userOwnedCount (rs : RegionState) : Nat :=
   (rs.states.toList.filter fun | .userOwned => true | _ => false).length
 
-private theorem list_bufState_partition (xs : List BufState) :
+private theorem list_bufState_partition (xs : List BufferState) :
     (xs.filter fun | .free => true | _ => false).length +
     (xs.filter fun | .userOwned => true | _ => false).length +
     (xs.filter isKernelOwned).length = xs.length := by
@@ -213,7 +213,7 @@ theorem T5g_slot_partition_conservation (rs : RegionState) :
   exact Array.length_toList
 
 /-- Helper: setting a kernel-owned slot to `.userOwned` strictly decreases `inFlightCount` by 1. -/
-private theorem filter_set_kernel_to_user (xs : List BufState) (i : Nat) (hLt : i < xs.length)
+private theorem filter_set_kernel_to_user (xs : List BufferState) (i : Nat) (hLt : i < xs.length)
     (hK : isKernelOwned xs[i] = true) :
     ((xs.set i .userOwned).filter isKernelOwned).length + 1 =
       (xs.filter isKernelOwned).length := by
@@ -251,8 +251,8 @@ theorem T7_reclaim_decreases_inFlightCount {rs rs' : RegionState} {s : SlotId} {
   unfold RegionState.reclaimFromKernel at hRec
   split at hRec
   · rename_i hLt
-    have hLtL : s.idx.toNat < rs.states.toList.length := by simpa using hLt
-    cases hEq : rs.states[s.idx.toNat] with
+    have hLtL : s.index.toNat < rs.states.toList.length := by simpa using hLt
+    cases hEq : rs.states[s.index.toNat] with
     | free => simp [hEq] at hRec
     | userOwned => simp [hEq] at hRec
     | kernelInFlight t =>
@@ -260,26 +260,26 @@ theorem T7_reclaim_decreases_inFlightCount {rs rs' : RegionState} {s : SlotId} {
       by_cases hTok : (t == tok) = true
       · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
         subst hRec
-        have hK : isKernelOwned rs.states.toList[s.idx.toNat] = true := by
+        have hK : isKernelOwned rs.states.toList[s.index.toNat] = true := by
           rw [Array.getElem_toList hLt, hEq]; rfl
-        have hSet : (rs.states.set s.idx.toNat .userOwned).toList =
-                    rs.states.toList.set s.idx.toNat .userOwned := Array.toList_set ..
+        have hSet : (rs.states.set s.index.toNat .userOwned).toList =
+                    rs.states.toList.set s.index.toNat .userOwned := Array.toList_set ..
         dsimp only
         rw [hSet]
-        exact filter_set_kernel_to_user rs.states.toList s.idx.toNat hLtL hK
+        exact filter_set_kernel_to_user rs.states.toList s.index.toNat hLtL hK
       · simp [hTok] at hRec
     | cancelling t =>
       simp only [hEq] at hRec
       by_cases hTok : (t == tok) = true
       · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
         subst hRec
-        have hK : isKernelOwned rs.states.toList[s.idx.toNat] = true := by
+        have hK : isKernelOwned rs.states.toList[s.index.toNat] = true := by
           rw [Array.getElem_toList hLt, hEq]; rfl
-        have hSet : (rs.states.set s.idx.toNat .userOwned).toList =
-                    rs.states.toList.set s.idx.toNat .userOwned := Array.toList_set ..
+        have hSet : (rs.states.set s.index.toNat .userOwned).toList =
+                    rs.states.toList.set s.index.toNat .userOwned := Array.toList_set ..
         dsimp only
         rw [hSet]
-        exact filter_set_kernel_to_user rs.states.toList s.idx.toNat hLtL hK
+        exact filter_set_kernel_to_user rs.states.toList s.index.toNat hLtL hK
       · simp [hTok] at hRec
   · simp at hRec
 
@@ -337,19 +337,19 @@ theorem T7_drain_terminates (rs : RegionState) (hBound : rs.states.size ≤ UInt
       exact ⟨i, hLt, by simpa [hLt] using hTrue⟩
     obtain ⟨i, hLt, hK⟩ := hEx
     let s : SlotId := ⟨UInt32.ofNat i⟩
-    have hIdx : s.idx.toNat = i := by
+    have hIdx : s.index.toNat = i := by
       change (UInt32.ofNat i).toNat = i
       rw [UInt32.toNat_ofNat']
       exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hLt hBd)
-    have hLtS : s.idx.toNat < r.states.size := by rw [hIdx]; exact hLt
+    have hLtS : s.index.toNat < r.states.size := by rw [hIdx]; exact hLt
     cases hEq : r.states[i] with
     | free => simp [hEq, isKernelOwned] at hK
     | userOwned => simp [hEq, isKernelOwned] at hK
     | kernelInFlight tok =>
-      let r2 : RegionState := { r with states := r.states.set s.idx.toNat .userOwned }
+      let r2 : RegionState := { r with states := r.states.set s.index.toNat .userOwned }
       have hRec : r.reclaimFromKernel s tok = .ok r2 := by
         unfold RegionState.reclaimFromKernel
-        have hEqS : r.states[s.idx.toNat] = .kernelInFlight tok := by
+        have hEqS : r.states[s.index.toNat] = .kernelInFlight tok := by
           simpa [hIdx] using hEq
         simp [hLtS, hEqS, r2]
       have hDec := T7_reclaim_decreases_inFlightCount hRec
@@ -359,10 +359,10 @@ theorem T7_drain_terminates (rs : RegionState) (hBound : rs.states.size ≤ UInt
       obtain ⟨r3, hSteps, hZero⟩ := ih r2 hBd2 hCnt2
       exact ⟨r3, .succ (.reclaim hRec) hSteps, hZero⟩
     | cancelling tok =>
-      let r2 : RegionState := { r with states := r.states.set s.idx.toNat .userOwned }
+      let r2 : RegionState := { r with states := r.states.set s.index.toNat .userOwned }
       have hRec : r.reclaimFromKernel s tok = .ok r2 := by
         unfold RegionState.reclaimFromKernel
-        have hEqS : r.states[s.idx.toNat] = .cancelling tok := by
+        have hEqS : r.states[s.index.toNat] = .cancelling tok := by
           simpa [hIdx] using hEq
         simp [hLtS, hEqS, r2]
       have hDec := T7_reclaim_decreases_inFlightCount hRec
@@ -375,12 +375,12 @@ theorem T7_drain_terminates (rs : RegionState) (hBound : rs.states.size ≤ UInt
 /-! ### Part B: `InFlightTable` Round-Trip & Generational ABA Rejection (T5e–T5f) -/
 
 /-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the lower 32-bit `slotIdx`. -/
-theorem userData_pack_slotIdx (g idx : UInt32) :
-    UserData.slotIdx (UserData.pack g idx) = idx := by
+theorem userData_pack_slotIndex (g idx : UInt32) :
+    UserData.slotIndex (UserData.pack g idx) = idx := by
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro k
-  unfold UserData.slotIdx UserData.pack
+  unfold UserData.slotIndex UserData.pack
   have hg : g.toNat < 2 ^ 32 := g.toNat_lt
   have hi : idx.toNat < 2 ^ 32 := idx.toNat_lt
   have hShift : (g.toUInt64 <<< 32).toNat = g.toNat <<< 32 := by
@@ -399,13 +399,13 @@ theorem userData_pack_slotIdx (g idx : UInt32) :
       Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) (by omega)))
     simp [hk, hIdxBit]
 
-/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the upper 32-bit `gen`. -/
-theorem userData_pack_gen (g idx : UInt32) :
-    UserData.gen (UserData.pack g idx) = g := by
+/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the upper 32-bit `generation`. -/
+theorem userData_pack_generation (g idx : UInt32) :
+    UserData.generation (UserData.pack g idx) = g := by
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro k
-  unfold UserData.gen UserData.pack
+  unfold UserData.generation UserData.pack
   have hg : g.toNat < 2 ^ 32 := g.toNat_lt
   have hi : idx.toNat < 2 ^ 32 := idx.toNat_lt
   have hShift : (g.toUInt64 <<< 32).toNat = g.toNat <<< 32 := by
@@ -470,8 +470,8 @@ theorem T5e_table_insert_complete_roundtrip {α : Type}
       subst hTokEq
       subst hT1Eq
       unfold InFlightTable.complete
-      rw [userData_pack_slotIdx, userData_pack_gen]
-      have hLtSet : idx.toNat < (t.slots.set idx.toNat { gen := t.slots[idx.toNat].gen, entry := some entry }).size := by
+      rw [userData_pack_slotIndex, userData_pack_generation]
+      have hLtSet : idx.toNat < (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry }).size := by
         simpa using hLt
       simp only [hLtSet, ↓reduceDIte, Array.getElem_set_self, bne_self_eq_false, Bool.false_eq_true,
                  ↓reduceIte]
@@ -492,17 +492,17 @@ theorem T5f_table_complete_rejects_duplicate_or_aba {α : Type}
   dsimp only at hComp
   split at hComp
   · rename_i hLt
-    by_cases hNe : (t.slots[(UserData.slotIdx tok).toNat].gen != UserData.gen tok) = true
+    by_cases hNe : (t.slots[(UserData.slotIndex tok).toNat].generation != UserData.generation tok) = true
     · simp [hNe] at hComp
     · simp only [hNe, Bool.false_eq_true, ↓reduceIte] at hComp
-      cases hEnt : t.slots[(UserData.slotIdx tok).toNat].entry with
+      cases hEnt : t.slots[(UserData.slotIndex tok).toNat].entry with
       | none => simp [hEnt] at hComp
       | some e =>
         simp only [hEnt, Except.ok.injEq, Prod.mk.injEq] at hComp
         rcases hComp with ⟨_, hT'Eq⟩
         subst hT'Eq
-        have hGenEq : t.slots[(UserData.slotIdx tok).toNat].gen = UserData.gen tok := by
-          cases hB : (t.slots[(UserData.slotIdx tok).toNat].gen == UserData.gen tok)
+        have hGenEq : t.slots[(UserData.slotIndex tok).toNat].generation = UserData.generation tok := by
+          cases hB : (t.slots[(UserData.slotIndex tok).toNat].generation == UserData.generation tok)
           · exfalso; apply hNe; simp [bne, hB]
           · exact beq_iff_eq.mp hB
         unfold InFlightTable.complete

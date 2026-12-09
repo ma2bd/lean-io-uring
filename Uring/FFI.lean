@@ -26,12 +26,12 @@ def RawRegion : Type := RawRegionPointed.type
 
 instance : Nonempty RawRegion := RawRegionPointed.property
 
-private opaque RawBufRingPointed : NonemptyType
+private opaque RawBufferRingPointed : NonemptyType
 
 /-- Opaque handle wrapping the C `raw_buf_ring_t` provided buffer ring (`IORING_REGISTER_PBUF_RING`). -/
-def RawBufRing : Type := RawBufRingPointed.type
+def RawBufferRing : Type := RawBufferRingPointed.type
 
-instance : Nonempty RawBufRing := RawBufRingPointed.property
+instance : Nonempty RawBufferRing := RawBufferRingPointed.property
 
 namespace RawRing
 
@@ -81,7 +81,7 @@ opaque writeSqeRaw
   (len : UInt32)
   (opFlags : UInt32)
   (userData : UInt64)
-  (bufIndex : UInt16) : BaseIO Unit
+  (bufferIndex : UInt16) : BaseIO Unit
 
 @[extern "lean_uring_cqe_user_data"]
 opaque cqeUserData (ring : @& RawRing) (slotIdx : UInt32) : BaseIO UInt64
@@ -130,22 +130,22 @@ opaque readBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
 
 end RawRegion
 
-namespace RawBufRing
+namespace RawBufferRing
 
 @[extern "lean_uring_buf_ring_create"]
-opaque create (ring : @& RawRing) (entries : UInt32) (bufSize : UInt32) (bgid : UInt16) :
-    IO RawBufRing
+opaque create (ring : @& RawRing) (entries : UInt32) (bufferSize : UInt32) (bgid : UInt16) :
+    IO RawBufferRing
 
 @[extern "lean_uring_buf_ring_read"]
-opaque readBytes (br : @& RawBufRing) (bid : UInt16) (len : UInt32) : IO ByteArray
+opaque readBytes (br : @& RawBufferRing) (bid : UInt16) (len : UInt32) : IO ByteArray
 
 @[extern "lean_uring_buf_ring_recycle"]
-opaque recycle (br : @& RawBufRing) (bid : UInt16) : BaseIO Unit
+opaque recycle (br : @& RawBufferRing) (bid : UInt16) : BaseIO Unit
 
 @[extern "lean_uring_buf_ring_destroy"]
-opaque destroy (ring : @& RawRing) (br : @& RawBufRing) : IO Unit
+opaque destroy (ring : @& RawRing) (br : @& RawBufferRing) : IO Unit
 
-end RawBufRing
+end RawBufferRing
 
 /- Portable POSIX file/pipe/socket helpers (implemented in `c/uring_shim.c`). -/
 namespace Posix
@@ -225,18 +225,18 @@ def eventfdSignal (fd : Int32) : IO Unit := eventfdSignalRaw fd.toUInt32
 
 end Posix
 
-/-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeom`. -/
+/-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeometry`. -/
 structure LinuxRing where
   /-- Opaque handle to the `mmap`ed C `uring_ring_t` ring descriptor. -/
   raw      : RawRing
   /-- Validated Submission Queue power-of-two geometry. -/
-  sqGeom   : RingGeom
+  sqGeometry   : RingGeometry
   /-- Validated Completion Queue power-of-two geometry. -/
-  cqGeom   : RingGeom
+  cqGeometry   : RingGeometry
   /-- Kernel feature bitmask reported by `io_uring_setup` (`IORING_FEAT_*`). -/
   features : UInt32
   /-- True when the kernel enabled `IORING_SETUP_NO_SQARRAY` (Linux ≥ 6.6). -/
-  noSqArr  : Bool
+  noSqArray  : Bool
 
 namespace LinuxRing
 
@@ -247,11 +247,11 @@ def openRing (entries : UInt32) (flags : UInt32 := 0) : IO LinuxRing := do
   let cqE ← RawRing.cqEntries raw
   let feats ← RawRing.features raw
   let noArr ← RawRing.noSqArray raw
-  let some sqG := RingGeom.ofEntries? sqE
+  let some sqG := RingGeometry.ofEntries? sqE
     | do RawRing.close raw; throw (IO.userError s!"Unsupported sq_entries={sqE}")
-  let some cqG := RingGeom.ofEntries? cqE
+  let some cqG := RingGeometry.ofEntries? cqE
     | do RawRing.close raw; throw (IO.userError s!"Unsupported cq_entries={cqE}")
-  return { raw := raw, sqGeom := sqG, cqGeom := cqG, features := feats, noSqArr := noArr }
+  return { raw := raw, sqGeometry := sqG, cqGeometry := cqG, features := feats, noSqArray := noArr }
 
 def registerBuffers (r : LinuxRing) (reg : RawRegion) : IO Unit :=
   RawRing.registerBuffers r.raw reg
@@ -276,8 +276,8 @@ abbrev LinuxM := ReaderT LinuxRing IO
 def LinuxM.exec (ring : LinuxRing) (act : LinuxM α) : IO α := act.run ring
 
 instance : RingMem LinuxM where
-  sqGeom := return (← read).sqGeom
-  cqGeom := return (← read).cqGeom
+  sqGeometry := return (← read).sqGeometry
+  cqGeometry := return (← read).cqGeometry
   loadSqHeadAcquire := do RawRing.loadSqHeadAcquire (← read).raw
   storeSqTailRelease v := do RawRing.storeSqTailRelease (← read).raw v
   loadSqFlagsAcquire := do RawRing.loadSqFlagsAcquire (← read).raw
@@ -286,7 +286,7 @@ instance : RingMem LinuxM where
   writeSqe slotIdx sqe := do
     RawRing.writeSqeRaw (← read).raw slotIdx
       sqe.opcode sqe.flags sqe.ioprio sqe.fd.toUInt32
-      sqe.off sqe.addr sqe.len sqe.opFlags sqe.userData sqe.bufIndex
+      sqe.off sqe.addr sqe.len sqe.opFlags sqe.userData sqe.bufferIndex
   readCqe slotIdx := do
     let raw := (← read).raw
     let ud ← RawRing.cqeUserData raw slotIdx

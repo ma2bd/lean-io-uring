@@ -73,9 +73,9 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
         st := st'
         if !cqe.isOk then
           return .error s!"NOP failed with res={cqe.res}"
-        let idx := (UserData.slotIdx cqe.userData).toNat
+        let idx := (UserData.slotIndex cqe.userData).toNat
         let expectedGen := UInt32.ofNat (idx + 1)
-        if UserData.gen cqe.userData != expectedGen then
+        if UserData.generation cqe.userData != expectedGen then
           return .error s!"Corrupted generation for slot {idx}"
         if h : idx < seen.size then
           if seen[idx] then
@@ -91,8 +91,8 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
 
 /-- M1.1: CoreEngine + generational InFlightTable out-of-order stress & ABA check on SimM. -/
 def testCoreEngineSim : IO Unit := do
-  let g8 : RingGeom := ⟨3, by decide, by decide⟩
-  let g16 : RingGeom := ⟨4, by decide, by decide⟩
+  let g8 : RingGeometry := ⟨3, by decide, by decide⟩
+  let g16 : RingGeometry := ⟨4, by decide, by decide⟩
   let driver : SimM (Except String Nat) := do
     let mut eng ← CoreEngine.init (α := Nat)
     let mut seen : Array Bool := Array.replicate 200 false
@@ -137,7 +137,7 @@ def testCoreEngineSim : IO Unit := do
     | .ok _ => return .error "ABA bug: stale generational token was accepted!"
     | .error _ => return .ok totalReaped
 
-  let (res, _) := driver.run (SimWorld.mkInit g8 g16 .lifo)
+  let (res, _) := driver.run (SimWorld.init g8 g16 .lifo)
   let n ← expectOk "CoreEngine Sim LIFO + ABA" res
   IO.println s!"[PASS] M1.1 CoreEngine LIFO stress + generational ABA rejection (ops={n})"
 
@@ -228,7 +228,7 @@ def testLinuxFixedBuffers : IO Unit := do
       let addr ← pool.slotAddr s
       let off := UInt64.ofNat (i * chunkSize.toNat)
       let (tok, eng') ← expectOk s!"submit writeFixed {i}"
-        (← eng.submitOp (.writeFixed fd s.toBufIndex addr chunkSize off) i (some s))
+        (← eng.submitOp (.writeFixed fd s.toBufferIndex addr chunkSize off) i (some s))
       eng := eng'
       pool ← expectOk s!"markInFlight writeFixed {i}" (pool.markInFlight s tok)
 
@@ -237,7 +237,7 @@ def testLinuxFixedBuffers : IO Unit := do
     for c in wComps do
       if c.cqe.res.toInt != chunkSize.toNat then
         throw (IO.userError s!"writeFixed chunk {c.entry.payload} returned {c.cqe.res}")
-      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      let some s := c.entry.bufferSlot | throw (IO.userError "missing bufferSlot")
       pool ← expectOk "reclaim writeFixed" (pool.reclaimFromKernel s c.token)
 
     -- Zero out all 8 slots, then read back in reverse slot assignment via batched READ_FIXED!
@@ -250,7 +250,7 @@ def testLinuxFixedBuffers : IO Unit := do
       let addr ← pool.slotAddr s
       let off := UInt64.ofNat (i * chunkSize.toNat)
       let (tok, eng') ← expectOk s!"submit readFixed {i}"
-        (← eng.submitOp (.readFixed fd s.toBufIndex addr chunkSize off) i (some s))
+        (← eng.submitOp (.readFixed fd s.toBufferIndex addr chunkSize off) i (some s))
       eng := eng'
       pool ← expectOk s!"markInFlight readFixed {i}" (pool.markInFlight s tok)
 
@@ -259,7 +259,7 @@ def testLinuxFixedBuffers : IO Unit := do
     for c in rComps do
       if c.cqe.res.toInt != chunkSize.toNat then
         throw (IO.userError s!"readFixed chunk {c.entry.payload} returned {c.cqe.res}")
-      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      let some s := c.entry.bufferSlot | throw (IO.userError "missing bufferSlot")
       pool ← expectOk "reclaim readFixed" (pool.reclaimFromKernel s c.token)
       let bs ← expectOk "readBytes fixed" (← pool.readBytes s chunkSize)
       let chunkIdx := c.entry.payload
@@ -325,7 +325,7 @@ def testLinuxTcpSockets : IO Unit := do
     for c in ioComps do
       if !c.cqe.isOk then
         throw (IO.userError s!"TCP {c.entry.payload} failed: {c.cqe.res}")
-      let some s := c.entry.bufSlot | throw (IO.userError "missing bufSlot")
+      let some s := c.entry.bufferSlot | throw (IO.userError "missing bufferSlot")
       pool ← expectOk s!"reclaim {c.entry.payload}" (pool.reclaimFromKernel s c.token)
       if c.entry.payload == "recv" then
         recvBytes := c.cqe.res.toNatClampNeg
@@ -434,7 +434,7 @@ def testM2FlowCopyFile : IO Unit := do
   for i in [:totalBytes] do
     payload := payload.push (UInt8.ofNat ((i * 31 + 17) % 251))
 
-  let copied ← Reactor.run (entries := 32) (bufSlots := 8) (bufSize := 16384) do
+  let copied ← Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 16384) do
     Switch.run fun sw => do
       let fSrcW ← File.openWrite sw srcPath
       fSrcW.writeAt payload 0
@@ -463,7 +463,7 @@ def testM2ParallelFileCopy : IO Unit := do
     payload := payload.push (UInt8.ofNat ((i * 13 + 7) % 253))
   IO.FS.writeBinFile srcPath payload
 
-  let copied ← Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 65536) do
+  let copied ← Reactor.run (entries := 64) (bufferSlots := 16) (bufferSize := 65536) do
     Switch.run fun sw => do
       let fSrc ← File.openRead sw srcPath
       let fDst ← File.openWrite sw dstPath
@@ -479,7 +479,7 @@ def testM2ParallelFileCopy : IO Unit := do
 /-- M2.3: Structured concurrency TCP echo server (4 concurrent clients + `Switch.fork`). -/
 def testM2ConcurrentTcpEcho : IO Unit := do
   let numClients : Nat := 4
-  let echoedCount ← Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 4096) do
+  let echoedCount ← Reactor.run (entries := 64) (bufferSlots := 16) (bufferSize := 4096) do
     Switch.run fun sw => do
       let listener ← Listener.bindLoopback sw 0 32
       let doneCountRef ← IO.mkRef (0 : Nat)
@@ -522,7 +522,7 @@ def testM2SwitchCancelOnError : IO Unit := do
   let cleanupRanRef ← IO.mkRef false
   let childDrainedRef ← IO.mkRef false
 
-  let caught ← Reactor.run (entries := 32) (bufSlots := 4) (bufSize := 1024) do
+  let caught ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 1024) do
     try
       Switch.run fun sw => do
         sw.onRelease (do
@@ -577,7 +577,7 @@ def testM2AsyncRingBridge : IO Unit := do
 def testM5AsyncOpenat : IO Unit := do
   let path := "/tmp/lean_uring_m5_openat.bin"
   let msg := "post-POSIX IORING_OP_OPENAT verified!".toUTF8
-  let readBack ← Reactor.run (entries := 32) (bufSlots := 8) (bufSize := 4096) do
+  let readBack ← Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 4096) do
     Switch.run fun sw => do
       let fw ← File.openWriteAsync sw path
       fw.writeAt msg 0
@@ -637,7 +637,7 @@ def testM5FixedFiles : IO Unit := do
 /-- M5.3: Native `IORING_OP_TIMEOUT` sleep (`UringM.sleepMs`). -/
 def testM5TimeoutSleep : IO Unit := do
   let t0 ← IO.monoNanosNow
-  Reactor.run (entries := 16) (bufSlots := 4) (bufSize := 1024) do
+  Reactor.run (entries := 16) (bufferSlots := 4) (bufferSize := 1024) do
     UringM.sleepMs 25
   let t1 ← IO.monoNanosNow
   let elapsedMs := (t1 - t0) / 1000000
@@ -648,7 +648,7 @@ def testM5TimeoutSleep : IO Unit := do
 /-- M5.4: Linked SQEs (`IOSQE_IO_LINK` + `IORING_OP_LINK_TIMEOUT`) canceling a blocked pipe read. -/
 def testM5LinkedTimeout : IO Unit := do
   let (rfd, wfd) ← Posix.pipe
-  let (opCqe, tsCqe) ← Reactor.run (entries := 16) (bufSlots := 4) (bufSize := 1024) do
+  let (opCqe, tsCqe) ← Reactor.run (entries := 16) (bufferSlots := 4) (bufferSize := 1024) do
     UringM.withSlot fun slot => do
       let r ← UringM.getReactor
       let addr ← r.slotAddr slot
@@ -664,7 +664,7 @@ def testM5LinkedTimeout : IO Unit := do
 def testM6MultishotAccept : IO Unit := do
   let nClients : Nat := 8
   let doneRef ← IO.mkRef (0 : Nat)
-  Reactor.run (entries := 64) (bufSlots := 16) (bufSize := 1024) do
+  Reactor.run (entries := 64) (bufferSlots := 16) (bufferSize := 1024) do
     Switch.run fun sw => do
       let listener ← Listener.bindLoopback sw 0 64
       -- Arm ONE single multishot accept SQE for all 8 connections
@@ -691,10 +691,10 @@ def testM6MultishotAccept : IO Unit := do
 
 /-- M6.2: Provided Buffer Ring (`IORING_REGISTER_PBUF_RING` + `IOSQE_BUFFER_SELECT`) across wrap-around. -/
 def testM6ProvidedBufRing : IO Unit := do
-  let rounds : Nat := 24 -- exceeds 8-entry BufRing (3× ring wrap-around + recycle!)
-  Reactor.run (entries := 32) (bufSlots := 4) (bufSize := 1024) do
+  let rounds : Nat := 24 -- exceeds 8-entry BufferRing (3× ring wrap-around + recycle!)
+  Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 1024) do
     Switch.run fun sw => do
-      let br ← BufRing.create sw 8 512 7
+      let br ← BufferRing.create sw 8 512 7
       let listener ← Listener.bindLoopback sw 0 16
       let srvSockRef : IO.Ref (Option Socket) ← IO.mkRef none
       sw.fork do
@@ -719,7 +719,7 @@ def testM6ProvidedBufRing : IO Unit := do
 
 /-- M6.3: `IORING_SETUP_SQPOLL` kernel-polled submission queue (zero-syscall submit path). -/
 def testM6Sqpoll : IO Unit := do
-  let count ← Reactor.run (entries := 32) (bufSlots := 2) (bufSize := 1024)
+  let count ← Reactor.run (entries := 32) (bufferSlots := 2) (bufferSize := 1024)
       (setupFlags := SetupFlags.sqpoll) do
     let mut ok : Nat := 0
     for _ in [:200] do
@@ -735,22 +735,22 @@ def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
   -- M0 checks
-  let g4 : RingGeom := ⟨2, by decide, by decide⟩
-  let g8 : RingGeom := ⟨3, by decide, by decide⟩
-  let (resFifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.mkInit g4 g8 .fifo)
+  let g4 : RingGeometry := ⟨2, by decide, by decide⟩
+  let g8 : RingGeometry := ⟨3, by decide, by decide⟩
+  let (resFifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.init g4 g8 .fifo)
   let nFifo ← expectOk "Sim FIFO" resFifo
   IO.println s!"[PASS] M0.1 Sim FIFO (cap=4, 100 NOPs, 25x wrap-around): reaped={nFifo}"
 
-  let (resLifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.mkInit g4 g8 .lifo)
+  let (resLifo, _) := (runNopRoundTrip (m := SimM) 100 4).run (SimWorld.init g4 g8 .lifo)
   let nLifo ← expectOk "Sim LIFO" resLifo
   IO.println s!"[PASS] M0.2 Sim LIFO adversarial reorder (100 NOPs): reaped={nLifo}"
 
-  let (resOvf, _) := (runNopRoundTrip (m := SimM) 64 8).run (SimWorld.mkInit g8 g4 .lifo)
+  let (resOvf, _) := (runNopRoundTrip (m := SimM) 64 8).run (SimWorld.init g8 g4 .lifo)
   let nOvf ← expectOk "Sim CQ overflow" resOvf
   IO.println s!"[PASS] M0.3 Sim CQ overflow/NODROP (sq=8, cq=4, 64 NOPs): reaped={nOvf}"
 
   let ring ← LinuxRing.openRing 8
-  IO.println s!"[INFO] Linux io_uring opened: sq_entries={ring.sqGeom.cap}, cq_entries={ring.cqGeom.cap}, no_sqarray={ring.noSqArr}, features=0x{String.ofList (Nat.toDigits 16 ring.features.toNat)}"
+  IO.println s!"[INFO] Linux io_uring opened: sq_entries={ring.sqGeometry.cap}, cq_entries={ring.cqGeometry.cap}, no_sqarray={ring.noSqArray}, features=0x{String.ofList (Nat.toDigits 16 ring.features.toNat)}"
   let resLinux ← (runNopRoundTrip (m := LinuxM) 1000 8).run ring
   ring.close
   let nLinux ← expectOk "Linux NOP round-trip" resLinux

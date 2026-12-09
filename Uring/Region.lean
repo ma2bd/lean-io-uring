@@ -21,7 +21,7 @@ import Uring.FFI
 namespace Uring
 
 /-- Lifecycle ownership state of a single pinned buffer slot. -/
-inductive BufState where
+inductive BufferState where
   /-- Slot is idle on the free list and unallocated. -/
   | free
   /-- Slot is exclusively owned by userspace (safe for `readBytes`/`writeBytes`). -/
@@ -35,10 +35,10 @@ inductive BufState where
 /-- Typed handle identifying a slot in a `RegionPool`. -/
 structure SlotId where
   /-- Zero-based slot index inside the arena (`< slotCount`). -/
-  idx : UInt32
+  index : UInt32
   deriving Repr, DecidableEq, Inhabited
 
-def SlotId.toBufIndex (s : SlotId) : UInt16 := s.idx.toUInt16
+def SlotId.toBufferIndex (s : SlotId) : UInt16 := s.index.toUInt16
 
 /-- Pure ownership tracker for a `slotCount × slotSize` buffer pool (works in tests & proofs). -/
 structure RegionState where
@@ -47,7 +47,7 @@ structure RegionState where
   /-- Byte size of each page-aligned buffer slot. -/
   slotSize   : UInt32
   /-- Per-slot ownership state array (`size = slotCount`). -/
-  states     : Array BufState
+  states     : Array BufferState
   /-- Stack of currently free slot indices available for `alloc`. -/
   freeList   : List UInt32
   /-- True once registered with the kernel via `IORING_REGISTER_BUFFERS`. -/
@@ -63,8 +63,8 @@ def init (slotCount : Nat) (slotSize : UInt32) (registered : Bool := false) : Re
     freeList   := (List.range slotCount).map UInt32.ofNat
     registered := registered }
 
-def stateOf (rs : RegionState) (s : SlotId) : Option BufState :=
-  rs.states[s.idx.toNat]?
+def stateOf (rs : RegionState) (s : SlotId) : Option BufferState :=
+  rs.states[s.index.toNat]?
 
 /-- Count of slots currently owned by the kernel (`kernelInFlight` or `cancelling`). -/
 def inFlightCount (rs : RegionState) : Nat :=
@@ -90,64 +90,64 @@ def alloc (rs : RegionState) : Option (SlotId × RegionState) :=
 
 /-- Hand slot ownership to the kernel upon SQE submission (`userOwned → kernelInFlight tok`). -/
 def markInFlight (rs : RegionState) (s : SlotId) (tok : UInt64) : Except String RegionState :=
-  if h : s.idx.toNat < rs.states.size then
-    match rs.states[s.idx.toNat] with
+  if h : s.index.toNat < rs.states.size then
+    match rs.states[s.index.toNat] with
     | .userOwned =>
-      .ok { rs with states := rs.states.set s.idx.toNat (.kernelInFlight tok) }
+      .ok { rs with states := rs.states.set s.index.toNat (.kernelInFlight tok) }
     | st =>
-      .error s!"RegionState.markInFlight: slot {s.idx} is {repr st}, expected userOwned"
+      .error s!"RegionState.markInFlight: slot {s.index} is {repr st}, expected userOwned"
   else
-    .error s!"RegionState.markInFlight: slot {s.idx} out of bounds (count={rs.slotCount})"
+    .error s!"RegionState.markInFlight: slot {s.index} out of bounds (count={rs.slotCount})"
 
 /-- Record an async cancellation request (`kernelInFlight tok → cancelling tok`).
     NOTE: Does NOT restore `userOwned`; caller must still wait for the original CQE! -/
 def markCancelling (rs : RegionState) (s : SlotId) (tok : UInt64) : Except String RegionState :=
-  if h : s.idx.toNat < rs.states.size then
-    match rs.states[s.idx.toNat] with
+  if h : s.index.toNat < rs.states.size then
+    match rs.states[s.index.toNat] with
     | .kernelInFlight t =>
       if t == tok then
-        .ok { rs with states := rs.states.set s.idx.toNat (.cancelling tok) }
+        .ok { rs with states := rs.states.set s.index.toNat (.cancelling tok) }
       else
-        .error s!"RegionState.markCancelling: slot {s.idx} token mismatch ({t} != {tok})"
+        .error s!"RegionState.markCancelling: slot {s.index} token mismatch ({t} != {tok})"
     | st =>
-      .error s!"RegionState.markCancelling: slot {s.idx} is {repr st}, expected kernelInFlight"
+      .error s!"RegionState.markCancelling: slot {s.index} is {repr st}, expected kernelInFlight"
   else
-    .error s!"RegionState.markCancelling: slot {s.idx} out of bounds"
+    .error s!"RegionState.markCancelling: slot {s.index} out of bounds"
 
 /-- Reclaim slot ownership from kernel after reaping the matching CQE
     (`kernelInFlight tok | cancelling tok → userOwned`). -/
 def reclaimFromKernel (rs : RegionState) (s : SlotId) (tok : UInt64) : Except String RegionState :=
-  if h : s.idx.toNat < rs.states.size then
-    match rs.states[s.idx.toNat] with
+  if h : s.index.toNat < rs.states.size then
+    match rs.states[s.index.toNat] with
     | .kernelInFlight t | .cancelling t =>
       if t == tok then
-        .ok { rs with states := rs.states.set s.idx.toNat .userOwned }
+        .ok { rs with states := rs.states.set s.index.toNat .userOwned }
       else
-        .error s!"RegionState.reclaimFromKernel: slot {s.idx} token mismatch ({t} != {tok})"
+        .error s!"RegionState.reclaimFromKernel: slot {s.index} token mismatch ({t} != {tok})"
     | st =>
-      .error s!"RegionState.reclaimFromKernel: slot {s.idx} is {repr st}, expected in-flight/cancelling"
+      .error s!"RegionState.reclaimFromKernel: slot {s.index} is {repr st}, expected in-flight/cancelling"
   else
-    .error s!"RegionState.reclaimFromKernel: slot {s.idx} out of bounds"
+    .error s!"RegionState.reclaimFromKernel: slot {s.index} out of bounds"
 
 /-- Return a user-owned slot back to the free list (`userOwned → free`). -/
 def release (rs : RegionState) (s : SlotId) : Except String RegionState :=
-  if h : s.idx.toNat < rs.states.size then
-    match rs.states[s.idx.toNat] with
+  if h : s.index.toNat < rs.states.size then
+    match rs.states[s.index.toNat] with
     | .userOwned =>
       .ok { rs with
-        states   := rs.states.set s.idx.toNat .free
-        freeList := s.idx :: rs.freeList }
+        states   := rs.states.set s.index.toNat .free
+        freeList := s.index :: rs.freeList }
     | st =>
-      .error s!"RegionState.release: slot {s.idx} is {repr st}, expected userOwned"
+      .error s!"RegionState.release: slot {s.index} is {repr st}, expected userOwned"
   else
-    .error s!"RegionState.release: slot {s.idx} out of bounds"
+    .error s!"RegionState.release: slot {s.index} out of bounds"
 
 /-- Verify userspace holds exclusive access to `s` before reading or writing bytes. -/
 def checkUserOwned (rs : RegionState) (s : SlotId) : Except String Unit :=
   match rs.stateOf s with
   | some .userOwned => .ok ()
-  | some st => .error s!"Region access denied: slot {s.idx} is {repr st} (not userOwned)"
-  | none    => .error s!"Region access denied: slot {s.idx} out of bounds"
+  | some st => .error s!"Region access denied: slot {s.index} is {repr st} (not userOwned)"
+  | none    => .error s!"Region access denied: slot {s.index} out of bounds"
 
 end RegionState
 
@@ -202,7 +202,7 @@ def release (pool : RegionPool) (s : SlotId) : Except String RegionPool :=
 
 /-- Get the raw memory address of a pinned slot (for SQE `addr` fields). -/
 def slotAddr (pool : RegionPool) (s : SlotId) : BaseIO UInt64 :=
-  RawRegion.slotAddr pool.raw s.idx
+  RawRegion.slotAddr pool.raw s.index
 
 /-- Copy bytes from Lean `ByteArray` into a `userOwned` pinned slot. -/
 def writeBytes (pool : RegionPool) (s : SlotId) (data : ByteArray) (offset : UInt32 := 0) :
@@ -210,7 +210,7 @@ def writeBytes (pool : RegionPool) (s : SlotId) (data : ByteArray) (offset : UIn
   match pool.state.checkUserOwned s with
   | .error e => return .error e
   | .ok () =>
-    RawRegion.writeBytes pool.raw s.idx offset data
+    RawRegion.writeBytes pool.raw s.index offset data
     return .ok ()
 
 /-- Copy `len` bytes out of a `userOwned` pinned slot into a fresh exclusive Lean `ByteArray`. -/
@@ -219,7 +219,7 @@ def readBytes (pool : RegionPool) (s : SlotId) (len : UInt32) (offset : UInt32 :
   match pool.state.checkUserOwned s with
   | .error e => return .error e
   | .ok () =>
-    let bs ← RawRegion.readBytes pool.raw s.idx offset len
+    let bs ← RawRegion.readBytes pool.raw s.index offset len
     return .ok bs
 
 end RegionPool
