@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 /-!
-The manual is a **sibling** Lake package: it requires the `lean-io-uring` development by local
+The manual is a **sibling** Lake package: it requires the `io-uring` development by local
 path (`".."`), while the development requires nothing of `doc/`. `lake build` at the repository
 root is therefore untouched by Verso or its dependencies.
 -/
@@ -13,7 +13,7 @@ root is therefore untouched by Verso or its dependencies.
 -- and `Type`-valued definitions in `{docstring}`).
 require verso from git "https://github.com/ma2bd/verso"
   @ "mb/keyboard-page-navigation-v4.36.0"
-require «lean-io-uring» from ".."
+require «io-uring» from ".."
 
 package doc where
   reservoir := false

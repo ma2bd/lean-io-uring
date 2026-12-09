@@ -3,7 +3,7 @@
  "packages":
  [{"type": "path",
    "scope": "",
-   "name": "«lean-io-uring»",
+   "name": "«io-uring»",
    "manifestFile": "lake-manifest.json",
    "inherited": false,
    "dir": "..",

@@ -1,7 +1,7 @@
 import Lake
 open System Lake DSL
 
-package «lean-io-uring» where
+package «io-uring» where
   version := v!"0.1.0"
   description := "A verified post-POSIX Linux io_uring asynchronous I/O subsystem for Lean 4"
   keywords := #["io_uring", "async", "io", "linux", "systems", "verification", "concurrency"]
