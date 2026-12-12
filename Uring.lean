@@ -14,3 +14,6 @@ import Uring.Spec.Proofs
 import Uring.Spec.Ownership
 import Uring.Spec.ExecBridge
 import Uring.Spec.Multishot
+import Uring.Spec.BufferRing
+import Uring.Spec.Sqpoll
+import Uring.Spec.Switch

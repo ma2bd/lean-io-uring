@@ -10,7 +10,7 @@ set_option pp.rawOnError true
 shortTitle := "Roadmap"
 %%%
 
-All milestones (`M0`–`M9`) are complete, verified on Linux `7.0.0` (`aarch64`),
+All milestones (`M0`–`M13`) are complete, verified on Linux `7.0.0` (`aarch64`),
 and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
 
 # Completed milestones
@@ -84,8 +84,35 @@ and audited with zero `sorry`s and zero warnings (`weak.warningAsError = true`).
   `weak.verso.docstring.allowMissing = false` in Verso so every referenced declaration, structure
   field, and constructor has verified live documentation.
 
-: *M9 — Continuous Integration & GitHub Pages*
+: *M9 — Continuous Integration & GitHub Pages* (`145af90`)
 
   Added `.github/workflows/ci.yml` automating `c/abi_check.c`, zero-warning Lean builds, the
   full Linux `io_uring` test suite, `Audit.lean` pure-axiom checking, and Verso HTML manual
   rendering and deployment to GitHub Pages.
+
+: *M10 — CI Caching, Reservoir Packaging & `v0.1.0`* (`5e49abf`)
+
+  Added dual MIT/Apache-2.0 licensing, Reservoir metadata (`io-uring`), `doc/.lake` CI caching,
+  `lake test` driver, and Node 24 Actions.
+
+: *M11 — Upstream `Std.Async` Adapter & Head-to-Head `libuv` Benchmark* (`44ca664`)
+
+  Added `Std.Async` (`submitAsync`, `submitCheckedAsync`, `Selector`) interoperability over
+  `AsyncRing` and benchmarked `http_echo` head-to-head against Lean 4.36's upstream
+  `Std.Async.TCP` (`libuv`): `3.18×` faster single-core (`113k` vs `35.7k req/s`) and `8.45×`
+  faster multi-core (`486k` vs `57.6k req/s`).
+
+: *M12 — Multishot `recv`, Direct Descriptors, `SEND_ZC`, `SPLICE`, & Async FS* (`6415cb6`)
+
+  Added `IORING_RECV_MULTISHOT` + `BufferRing` in `http_echo` (`176.2k req/s` single-worker,
+  `494.6k req/s` 4-worker — `4.94×` and `8.59×` faster than `libuv`), direct descriptors
+  (`IORING_FILE_INDEX_ALLOC`), zero-copy `IORING_OP_SEND_ZC` (`IORING_CQE_F_NOTIF`),
+  `IORING_OP_SPLICE`, and async `fsync`/`statx`/`mkdirat`/`renameat`/`unlinkat`/`rmdir`.
+
+: *M13 — Paper-Worthy Formal Verification (`T10`, `T11`, `T12`)*
+
+  Mechanized weak-memory verification of the third SPSC Provided Buffer Ring (`T10a–T10d`,
+  including a relaxed-tail counterexample), Dekker store-load `SQPOLL` lost-wakeup safety and
+  unfenced counterexample (`T11a–T11b`), and `Switch` structured concurrency exit, LIFO cleanup,
+  and bounded drain termination (`T12a–T12c`)—all in 100% pure Lean 4 (`911` `Uring.Spec`
+  declarations audited against `[propext, Classical.choice, Quot.sound]`).

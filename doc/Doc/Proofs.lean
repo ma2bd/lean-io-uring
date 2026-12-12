@@ -4,21 +4,25 @@ import Uring.Spec.Proofs
 import Uring.Spec.Ownership
 import Uring.Spec.ExecBridge
 import Uring.Spec.Multishot
+import Uring.Spec.BufferRing
+import Uring.Spec.Sqpoll
+import Uring.Spec.Switch
 
 open Verso.Genre Manual
 open Uring.Spec
 
 set_option pp.rawOnError true
 
-#doc (Manual) "Mechanized Proofs (T1–T9 & Executable Refinement)" =>
+#doc (Manual) "Mechanized Proofs (T1–T12 & Executable Refinement)" =>
 
 %%%
-shortTitle := "Proofs (T1–T9)"
+shortTitle := "Proofs (T1–T12)"
 %%%
 
 All theorems in this chapter are proved in 100% pure Lean 4 (`Uring/Spec/Modular.lean`,
-`Uring/Spec/Proofs.lean`, `Uring/Spec/Ownership.lean`, `Uring/Spec/ExecBridge.lean`, and
-`Uring/Spec/Multishot.lean`), checked by `Audit.lean` to depend only on `propext`,
+`Uring/Spec/Proofs.lean`, `Uring/Spec/Ownership.lean`, `Uring/Spec/ExecBridge.lean`,
+`Uring/Spec/Multishot.lean`, `Uring/Spec/BufferRing.lean`, `Uring/Spec/Sqpoll.lean`, and
+`Uring/Spec/Switch.lean`), checked by `Audit.lean` to depend only on `propext`,
 `Classical.choice`, and `Quot.sound` (zero `sorryAx`, zero `Lean.ofReduceBool`).
 
 # Modular 32-bit wrap-around lemmas (`Uring/Spec/Modular.lean`)
@@ -179,3 +183,68 @@ M5 and M6:
 {docstring T9a_linked_chain_length_preserved}
 
 {docstring T9b_linked_chain_error_cascade}
+
+# T10: Provided Buffer Ring weak-memory safety (`Uring/Spec/BufferRing.lean`)
+
+`IORING_REGISTER_PBUF_RING` introduces a *third* SPSC lock-free ring where userspace recycles
+`struct io_uring_buf` descriptors via `store_release(br->tail)` and the kernel consumes them for
+`IOSQE_BUFFER_SELECT` operations. We prove boundedness (`T10a`), disjoint descriptor-slot
+ownership (`T10b`), Release-Acquire descriptor visibility (`T10c`), and a negative counterexample
+(`T10d`) proving that a relaxed `br->tail` store leaks stale descriptors.
+
+{docstring BufferDesc}
+
+{docstring PBufWorld}
+
+{docstring PBufStep}
+
+{docstring PBufInv}
+
+{docstring T10a_pbuf_bounded_and_wrap_safe}
+
+{docstring T10b_pbuf_disjoint_slot_ownership}
+
+{docstring T10c_pbuf_ra_descriptor_visibility}
+
+{docstring T10d_relaxed_pbuf_tail_loses_descriptor}
+
+# T11: `IORING_SETUP_SQPOLL` Dekker lost-wakeup protocol (`Uring/Spec/Sqpoll.lean`)
+
+In `SQPOLL` mode, the kernel polling thread parks via a Dekker store-load handshake over
+`sq_tail` and `IORING_SQ_NEED_WAKEUP`. We prove both halves: under a full store-load fence,
+no submitted SQE can ever be stranded with the kernel asleep and userspace skipping
+`IORING_ENTER_SQ_WAKEUP` (`T11a`); without the store-load barrier, store-buffer reordering admits
+a constructive lost-wakeup deadlock (`T11b`).
+
+{docstring SqpollState}
+
+{docstring SqpollFencedStep}
+
+{docstring SqpollInv}
+
+{docstring T11a_sqpoll_no_lost_wakeup}
+
+{docstring UnfencedSqpollState}
+
+{docstring T11b_sqpoll_without_barrier_loses_wakeup}
+
+# T12: `Switch` structured concurrency drain & LIFO cleanup (`Uring/Spec/Switch.lean`)
+
+Connecting `RegionState` and `T7_drain_terminates` directly to the `Switch.run` scope lifecycle
+(`running → draining → cleaning → exited`), we prove zero leaked fibers or kernel-owned DMA
+buffers upon exit (`T12a`), strict post-drain LIFO cleanup ordering (`T12b`), and finite bounded
+drain-and-cleanup termination under weak fairness (`T12c`).
+
+{docstring SwitchPhase}
+
+{docstring SwitchModel}
+
+{docstring SwitchStep}
+
+{docstring SwitchInv}
+
+{docstring T12a_switch_exit_implies_zero_live_fibers_and_buffers}
+
+{docstring T12b_switch_cleanup_lifo_order}
+
+{docstring T12c_switch_bounded_drain_termination}

@@ -18,10 +18,10 @@ and docstring straight from the Lean source at build time.
 cc -Wall -Wextra -Werror -std=c11 c/abi_check.c -o /tmp/abi_check && /tmp/abi_check
 
 # 2. Build library, C shim, proofs, tests, and demos (weak.warningAsError = true)
-lake build uring_m0_test urcp http_echo
+lake build uring_m0_test urcp http_echo http_echo_libuv
 
-# 3. Run M0 + M1 + M2 + M5 + M6 simulator and real Linux io_uring integration tests
-lake exe uring_m0_test
+# 3. Run M0–M12 simulator and real Linux io_uring integration tests (26 tests)
+lake test
 
 # 4. Run the axiom audit (zero sorry/unsafe anywhere; Uring.Spec uses only propext/choice/Quot.sound)
 lake env lean Audit.lean
@@ -67,10 +67,10 @@ Then open <http://127.0.0.1:8000/>.
 | `Uring/Region.lean` | Pinned fixed-buffer `RegionState` / `RegionPool` ownership state machine |
 | `Uring/Core.lean` | Typed `CoreOp` (incl. `openat`, `timeout`, `linkTimeout`, multishot `accept`, `recvBufferRing`), generational `InFlightTable` (`peek` + ABA prevention), `CoreEngine` |
 | `Uring/Runtime.lean` | Single-domain SPSC cooperative `Reactor`, `UringM` (`sleepMs`, `submitWithTimeout`, multishot), structured concurrency `Switch` |
-| `Uring/Flow.lean` | Eio-style `File` (incl. async `openat`), `Socket`, `Listener` (incl. `acceptMultishot`), `BufferRing`, `Flow.Source`/`Sink`, zero-copy `Flow.copy`, `copyFileParallel` |
-| `Uring/Async.lean` | `AsyncRing` multi-threaded `IO.Promise` / `Task` bridge via Linux `eventfd` |
-| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T9** (`Proofs`, `Ownership`, `Multishot`), and executable `RingState` + `CoreEngine` refinement (`ExecBridge`) |
-| `examples/` | Standalone demos: `urcp` (parallel file copy + async `openat` `--many`) and `http_echo` (multi-core `SO_REUSEPORT` + `--multishot` HTTP/1.1 server) |
+| `Uring/Flow.lean` | Eio-style `File` (incl. async `openat` & `fsync`), `Socket` (`sendZeroCopySlotRangeAll`), `Listener` (`acceptMultishot`), `BufferRing` (`recvMultishot`), `FS` (`statx`/`mkdir`/`rename`/`unlink`/`rmdir`), `Flow.copy`, `copyFileParallel` |
+| `Uring/Async.lean` | `AsyncRing` multi-threaded `IO.Promise` / `Task` / `Std.Async` / `Selector` bridge via Linux `eventfd` |
+| `Uring/Spec/` | Pure Lean 4 formal semantics (`Abstract`, `Modular`, `RAView`), proofs **T1–T12** (`Proofs`, `Ownership`, `Multishot`, `BufferRing`, `Sqpoll`, `Switch`), and executable `RingState` + `CoreEngine` refinement (`ExecBridge`) |
+| `examples/` | Standalone demos: `urcp`, `http_echo` (`SO_REUSEPORT` + `--multishot` + `--multishot-recv`), and `http_echo_libuv` (Lean `Std.Async.TCP` baseline) |
 | `bench/` | Reference C `liburing` ceiling (`urcp_c.c`) and reproducible benchmark harness (`run_benchmarks.sh`) |
 | `Audit.lean` | Axiom checker across all `Uring.*` and `Uring.Spec.*` declarations |
 | `doc/` | Sibling Verso manual package (`weak.warningAsError = true`, `allowMissing = false`) |
@@ -88,27 +88,28 @@ intentional architectural deviations:
 |---|---|---|---|
 | **Ring logic boundary** | Wire `io_uring` via FFI (potentially wrapping `liburing`) | Zero `liburing` dependency. `c/uring_shim.c` exposes only raw syscalls, `mmap`, and C11 acquire/release atomics; the entire SPSC ring state machine lives in Lean over `RingMem` (`Uring/RingMem.lean`). | Runs the *exact same executable Lean code* on real Linux rings, on an adversarial pure simulator (`Uring/Sim.lean`), and in the executable refinement proofs (`Uring/Spec/ExecBridge.lean`), eliminating any C-to-Lean protocol gap. |
 | **Verification stack** | Suggested exploring NUS's Veil (SMT-backed invariant checking) | **100% pure Lean 4** (zero Veil, zero Mathlib, zero external SMT solvers), checked by `Audit.lean` so `Uring.Spec.*` depends only on `[propext, Classical.choice, Quot.sound]`. | Zero external solver TCB, fast compilation, and direct integration between weak-memory LTS proofs (`T1–T4`), bit-level `user_data` packing (`T5e–T5f`), and executable `RingState` / `CoreEngine` refinement. |
-| **Scope beyond the post** | Core 6 opcodes (`read`, `write`, `accept`, `recv`, `send`, `close`) + `T1–T4` | Added `IORING_OP_OPENAT`, `IORING_REGISTER_FILES`, `IORING_OP_TIMEOUT`, `IOSQE_IO_LINK` + `IORING_OP_LINK_TIMEOUT`, `IORING_ACCEPT_MULTISHOT` + `IORING_CQE_F_MORE`, `IORING_REGISTER_PBUF_RING` + `IOSQE_BUFFER_SELECT`, `IORING_SETUP_SQPOLL`, multi-core `SO_REUSEPORT`, proofs **T5–T9**, a strict zero-warning Verso manual (`doc/`), and GitHub Actions CI. | Covers real-world post-POSIX metadata, cancellation drain, multishot 1-to-many streams, and linked `-ECANCELED` cascades end-to-end. |
-| **Minor omissions** | Mentioned benchmarking against Lean's `libuv` (`Std.Internal.IO.Async`) and a POSIX fallback | Benchmarked against blocking `IO.FS` and C `liburing` (and bridged into `IO.Promise` / `Task` via `AsyncRing` + `eventfd`), without a `libuv` head-to-head benchmark or macOS `kqueue` backend. | Keeps the runtime focused on Linux `io_uring`, with the deterministic simulator covering macOS development and testing. |
+| **Scope beyond the post** | Core 6 opcodes (`read`, `write`, `accept`, `recv`, `send`, `close`) + `T1–T4` | Added `IORING_OP_OPENAT`, `IORING_REGISTER_FILES` + direct descriptors (`IORING_FILE_INDEX_ALLOC`), `IORING_OP_TIMEOUT`, `IOSQE_IO_LINK` + `IORING_OP_LINK_TIMEOUT`, `IORING_ACCEPT_MULTISHOT` + `IORING_RECV_MULTISHOT` + `IORING_CQE_F_MORE`, `IORING_REGISTER_PBUF_RING` + `IOSQE_BUFFER_SELECT`, `IORING_OP_SEND_ZC` (`IORING_CQE_F_NOTIF`), `IORING_OP_SPLICE`, async `fsync`/`statx`/`mkdirat`/`renameat`/`unlinkat`, `IORING_SETUP_SQPOLL`, multi-core `SO_REUSEPORT`, `Std.Async` + `Selector` adapter, proofs **T5–T12**, a strict zero-warning Verso manual (`doc/`), and GitHub Actions CI. | Covers real-world post-POSIX metadata, cancellation drain, multishot 1-to-many streams, linked `-ECANCELED` cascades, provided buffer rings, `SQPOLL` Dekker wakeups, and `Switch` structured concurrency end-to-end. |
+| **Remaining omission** | Mentioned a possible POSIX / `kqueue` fallback | Benchmarked head-to-head against blocking `IO.FS`, C `liburing`, and Lean 4.36's upstream `Std.Async.TCP` (`libuv`), without a macOS `kqueue` backend. | Keeps the runtime focused on Linux `io_uring`, with the deterministic simulator covering macOS development and testing. |
 
 ## Key Takeaways & Empirical Findings
 
 1. **Empirical confirmation of the post-POSIX thesis on small files:**
    On 256 MiB files, `lean-io-uring` outperformed blocking `IO.FS` (`6.06 GiB/s` vs `4.69 GiB/s` buffered; `7.5×` speedup on `O_DIRECT` from `QD=1 → 64`), yet initially *lost* on `1,000 × 8 KiB` small files (`17.1 ms` vs `11.4 ms`) because `open()` was still a synchronous POSIX syscall (`2,000` `openat` syscalls in hot page cache). Moving file opening into the ring via `IORING_OP_OPENAT` eliminated all `2,000` user `openat` syscalls and collapsed `6,000` file operations into `121` `io_uring_enter` calls—confirming that partial POSIX/ring hybrids lose on metadata-heavy paths.
 
-2. **A pure-Lean ring engine tracks C `liburing` closely and scales linearly across cores:**
-   Running the SPSC ring state machine, generational `InFlightTable`, and lock-free CPS cooperative reactor in Lean reached **`5.58 GiB/s`** vs **`6.99 GiB/s`** C `liburing` (~80%) on 256 MiB `O_DIRECT` with **68.5× fewer syscalls** than blocking Lean `IO.FS`, and scaled **4.54× across 4 `SO_REUSEPORT` workers** to **`493,136 req/s`** (`p50 = 258 µs`, `p99 = 384 µs`) with zero cross-core locks or per-request heap copies.
+2. **A pure-Lean ring engine tracks C `liburing` closely and outperforms `libuv` (`Std.Async.TCP`) by 4.9×–8.6×:**
+   Running the SPSC ring state machine, generational `InFlightTable`, and lock-free CPS cooperative reactor in Lean reached **`5.58 GiB/s`** vs **`6.99 GiB/s`** C `liburing` (~80%) on 256 MiB `O_DIRECT` with **68.5× fewer syscalls** than blocking Lean `IO.FS`. On HTTP/1.1 keep-alive (`wrk`), `--multishot --multishot-recv` reached **`176,230 req/s`** (`p50 = 170 µs`, `p99 = 260 µs`) on a single core (**4.94×** faster than Lean 4.36's upstream `Std.Async.TCP` / `libuv` at `35,675 req/s`) and **`494,570 req/s`** (`p50 = 225 µs`, `p99 = 424 µs`) across 4 `SO_REUSEPORT` workers (**8.59×** faster than `libuv` at `57,562 req/s`).
 
 3. **Perceus RC + async DMA + cancellation requires an explicit ownership automaton:**
-   Passing raw Lean `ByteArray` pointers directly into asynchronous kernel DMA conflicts with both Perceus in-place reuse (`lean_is_exclusive`) and asynchronous cancellation (`IORING_OP_ASYNC_CANCEL` does not reclaim a buffer until the *original* operation's CQE drains). Modeling every pinned slot explicitly as `free → userOwned → kernelInFlight → cancelling → userOwned` (`Uring/Region.lean`) paired with 64-bit generational `user_data` tokens solved both DMA aliasing and ABA collisions and proved directly verifiable (`T5a–T5g`, `T7`).
+   Passing raw Lean `ByteArray` pointers directly into asynchronous kernel DMA conflicts with both Perceus in-place reuse (`lean_is_exclusive`) and asynchronous cancellation (`IORING_OP_ASYNC_CANCEL` does not reclaim a buffer until the *original* operation's CQE drains). Modeling every pinned slot explicitly as `free → userOwned → kernelInFlight → cancelling → userOwned` (`Uring/Region.lean`) paired with 64-bit generational `user_data` tokens solved both DMA aliasing and ABA collisions and proved directly verifiable (`T5a–T5g`, `T7`, `T12`).
 
-4. **Non-SC Release-Acquire verification is compact under View Semantics:**
-   Representing C11 acquire/release with per-slot timestamped write histories (`SlotHistory`) and per-agent visibility views (`SlotView`) in `Uring/Spec/RAView.lean` (~350 LoC) sufficed to prove both positive visibility (`T3`, zero stale reads) and a mechanized negative counterexample (`relaxed_sq_tail_loses_visibility`) demonstrating that downgrading `store_release(sq_tail)` to a relaxed store genuinely loses visibility.
+4. **Non-SC Release-Acquire & Dekker verification is compact in pure Lean:**
+   Representing C11 acquire/release with per-slot timestamped write histories (`SlotHistory`) and per-agent visibility views (`SlotView`) sufficed to prove both positive visibility (`T3`, `T10c`) and mechanized negative counterexamples (`relaxed_sq_tail_loses_visibility`, `T10d_relaxed_pbuf_tail_loses_descriptor`), while a lightweight Dekker/store-buffer model proved both `SQPOLL` lost-wakeup exclusion (`T11a`) and the exact unfenced lost-wakeup deadlock (`T11b`).
 
 5. **Real-world Lean 4.36 FFI & Linux `io_uring` lessons:**
    - Scaling `http_echo` to 4 workers hit Linux's default `8 MiB` `RLIMIT_MEMLOCK` ceiling on `IORING_REGISTER_BUFFERS` (`ENOMEM`), exposing a latent C FFI bug where passing `lean_box(0)` instead of C `NULL` to `lean_decode_io_error` segfaulted on error paths, as well as lazy `lean_register_external_class` thread races (fixed with `pthread_once`).
+   - Direct descriptors (`IORING_FILE_INDEX_ALLOC`) bypass the process fd table entirely, so Linux rejects `O_CLOEXEC` with `-EINVAL` on `openatDirect` and requires `IORING_REGISTER_FILE_ALLOC_RANGE` to enable kernel slot auto-allocation.
    - Using `IORING_SETUP_NO_SQARRAY` on Linux ≥ 6.6 eliminates the legacy `sq_array` indirection while a static identity `sq_array` keeps the logical model identical on older kernels.
-   - Avoiding `bv_decide` in `Uring.Spec.*` (proving 64-bit `UserData` bit-packing via `Nat.eq_of_testBit_eq` + `omega`) keeps all 515 `Uring.Spec` declarations free of `Lean.ofReduceBool` and `Lean.trustCompiler`.
+   - Avoiding `bv_decide` in `Uring.Spec.*` (proving 64-bit `UserData` bit-packing via `Nat.eq_of_testBit_eq` + `omega`) keeps all `911` `Uring.Spec` declarations free of `Lean.ofReduceBool` and `Lean.trustCompiler`.
 
 ## License
 

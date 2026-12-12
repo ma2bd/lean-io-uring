@@ -51,12 +51,14 @@ single monadic boundary (`RingMem`):
 : `Uring.Spec` (formal semantics & mechanized proofs)
 
   100% pure Lean 4 (zero Mathlib, zero external SMT solvers). Models the two-ring User/Kernel
-  protocol under non-SC Release-Acquire view semantics, proves a negative counterexample showing
-  why `relaxed` stores break visibility, proves theorems *T1–T9* (32-bit wrap-around safety,
-  disjoint slot ownership, release-acquire visibility, exact-once submission conservation,
-  pinned buffer cancellation / slot partition conservation / generational ABA rejection, bounded
-  drain liveness, 1-to-many multishot `IORING_CQE_F_MORE` streams, and linked SQE `-ECANCELED`
-  cascades), and bridges both `RingState` and `CoreEngine` directly to the weak-memory LTS.
+  protocol, the third Provided Buffer Ring SPSC queue, `SQPOLL` Dekker wakeup synchronization,
+  and `Switch` structured concurrency scopes—proving theorems *T1–T12* (32-bit wrap-around safety,
+  disjoint slot ownership, release-acquire visibility with relaxed-fence counterexamples,
+  exact-once submission conservation, pinned buffer cancellation / slot partition conservation /
+  generational ABA rejection, bounded drain liveness, 1-to-many multishot `IORING_CQE_F_MORE`
+  streams, linked SQE `-ECANCELED` cascades, provided buffer ring weak-memory safety, `SQPOLL`
+  no-lost-wakeup Dekker exclusion with an unfenced counterexample, and `Switch` exit / LIFO
+  cleanup soundness) plus executable `RingState` and `CoreEngine` refinement.
 
 # What the build enforces
 
