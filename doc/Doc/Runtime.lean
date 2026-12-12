@@ -107,11 +107,12 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 
 {docstring Flow.copyFileParallel}
 
-# `IO.Promise` / `Task` bridge (`Uring/Async.lean`)
+# `Std.Async` (`IO.Promise` / `Task` / `Selector`) bridge (`Uring/Async.lean`)
 
-For interoperability with Lean 4's multi-threaded `Task` scheduler (`Std.Internal.IO.Async`),
-`AsyncRing` runs a dedicated SPSC reactor thread paired with a non-blocking Linux `eventfd`.
-Any Lean thread submits a `CoreOp` and receives a native `IO.Promise` or `Task`.
+For interoperability with Lean 4's multi-threaded `Task` scheduler and upstream `Std.Async`
+combinators (`concurrently`, `race`, `Selectable.one`), `AsyncRing` runs a dedicated SPSC reactor
+thread paired with a non-blocking Linux `eventfd`. Any Lean thread submits a `CoreOp` and receives
+a native `IO.Promise`, `Task`, `Std.Async.Async`, or `Std.Async.Selector`.
 
 {docstring AsyncRing}
 
@@ -120,5 +121,11 @@ Any Lean thread submits a `CoreOp` and receives a native `IO.Promise` or `Task`.
 {docstring AsyncRing.submitPromise}
 
 {docstring AsyncRing.submitTask}
+
+{docstring AsyncRing.submitAsync}
+
+{docstring AsyncRing.submitCheckedAsync}
+
+{docstring AsyncRing.selector}
 
 {docstring AsyncRing.shutdown}

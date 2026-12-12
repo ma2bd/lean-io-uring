@@ -14,6 +14,8 @@
       native `Task` scheduler seamlessly.
 -/
 import Std.Sync.Mutex
+import Std.Async
+import Std.Async.Select
 import Uring.ABI
 import Uring.FFI
 import Uring.Region
@@ -148,6 +150,41 @@ def submitTask (ar : AsyncRing) (op : CoreOp) : IO (Task (Except IO.Error RawCqe
   return prom.result?.map fun
     | some r => r
     | none   => .error (IO.userError "AsyncRing promise dropped before resolution")
+
+/--
+  Submit any `CoreOp` inside Lean 4's upstream `Std.Async.Async` monad, enabling full
+  interoperability with `Std.Async.Async.concurrently`, `race`, `background`, and `await`.
+-/
+def submitAsync (ar : AsyncRing) (op : CoreOp) : Std.Async.Async RawCqe :=
+  Std.Async.Async.ofPromise (ar.submitPromise op)
+
+/--
+  Submit any `CoreOp` inside `Std.Async.Async`, throwing an `IO.Error` if the kernel CQE
+  reports a negative `-errno` result and returning the non-negative `res` otherwise.
+-/
+def submitCheckedAsync (ar : AsyncRing) (op : CoreOp) : Std.Async.Async Int32 := do
+  let cqe ← ar.submitAsync op
+  if cqe.isOk then
+    return cqe.res
+  else
+    throw (IO.userError s!"io_uring AsyncRing op failed with res={cqe.res}")
+
+/--
+  Create a `Std.Async.Selector RawCqe` for an `io_uring` operation, allowing `io_uring`
+  completions to participate in `Std.Async.Selectable.one` alongside `Std.Async.TCP` and
+  `Std.Async.Sleep` timers.
+-/
+def selector (ar : AsyncRing) (op : CoreOp) : Std.Async.Selector RawCqe :=
+  { tryFn := pure none
+    registerFn := fun waiter => do
+      let prom ← ar.submitPromise op
+      discard <| IO.mapTask (t := prom.result?) fun res? => do
+        let res : Except IO.Error RawCqe :=
+          match res? with
+          | some r => r
+          | none   => .error (IO.userError "AsyncRing selector promise dropped")
+        waiter.race (pure ()) fun p => p.resolve res
+    unregisterFn := pure () }
 
 /-- Gracefully shut down the background reactor thread, draining all in-flight requests. -/
 def shutdown (ar : AsyncRing) : IO Unit := do

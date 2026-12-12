@@ -42,7 +42,7 @@ jobs:
       - name: Build Lean library, proofs, tests, and demos (zero warnings)
         uses: leanprover/lean-action@v1
         with:
-          build-args: uring_m0_test urcp http_echo
+          build-args: uring_m0_test urcp http_echo http_echo_libuv
 
       - name: Run simulator and Linux io_uring test suite
         run: lake test

@@ -9,6 +9,7 @@
     - M1.4: Linux loopback TCP IORING_OP_ACCEPT / SEND / RECV / CLOSE
     - M1.5: Linux pipe IORING_OP_ASYNC_CANCEL + buffer ownership enforcement
 -/
+import Std.Async.Timer
 import Uring
 
 open Uring
@@ -731,6 +732,30 @@ def testM6Sqpoll : IO Unit := do
     throw (IO.userError s!"M6.3 expected 200 SQPOLL NOPs, got {count}")
   IO.println s!"[PASS] M6.3 Linux IORING_SETUP_SQPOLL ({count} kernel-polled NOPs)"
 
+/-- M11.1: Upstream Lean `Std.Async` (`Async` + `Selectable.one`) interoperability over `AsyncRing`. -/
+def testM11StdAsyncAdapter : IO Unit := do
+  let ar ← AsyncRing.start 64
+  try
+    -- 1. Concurrent Std.Async.Async ops over io_uring
+    let act : Std.Async.Async (Nat × Bool) := do
+      let ops : Array (Std.Async.Async Int32) :=
+        (Array.range 40).map fun _ => ar.submitCheckedAsync .nop
+      let results ← Std.Async.Async.concurrentlyAll ops
+      let okCount := results.foldl (fun acc r => if r == 0 then acc + 1 else acc) 0
+      -- 2. Race io_uring Selector against a libuv Std.Async.Sleep timer via Selectable.one
+      let timer ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofInt 500)
+      let wonUring ← Std.Async.Selectable.one #[
+        Std.Async.Selectable.case (ar.selector .nop) (fun cqe => pure cqe.isOk),
+        Std.Async.Selectable.case timer.selector (fun _ => pure false)
+      ]
+      return (okCount, wonUring)
+    let (okCount, wonUring) ← act.block
+    if okCount != 40 || !wonUring then
+      throw (IO.userError s!"M11.1 Std.Async adapter failed: okCount={okCount}, wonUring={wonUring}")
+    IO.println s!"[PASS] M11.1 Std.Async adapter (40 concurrentlyAll ops + Selectable.one vs libuv timer)"
+  finally
+    ar.shutdown
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -781,5 +806,8 @@ def main : IO UInt32 := do
   testM6ProvidedBufRing
   testM6Sqpoll
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 checks passed ==="
+  -- M11 checks
+  testM11StdAsyncAdapter
+
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 checks passed ==="
   return 0

@@ -66,8 +66,16 @@ fiber checks out one pinned `RegionPool` slot, preloads the HTTP/1.1 response on
 half of the slot, and serves keep-alive requests with zero per-request heap copies via
 `Socket.sendSlotRangeAll`.
 
-Benchmarked with `wrk` (`5s` runs, zero socket errors):
+Benchmarked with `wrk` (`5s` runs, zero socket errors) head-to-head against an identical HTTP/1.1
+keep-alive server built on Lean 4.36's upstream `Std.Async.TCP` (`libuv`) stack
+(`examples/HttpEchoLibuv.lean`):
 
-* *Single worker (`--workers=1`), 32 connections (`wrk -t2 -c32`)*: *`115,833 req/s`* (`590,706` requests in `5.10s`), median latency `263 µs`, *p99 `324 µs`*
-* *Single worker (`--workers=1`), 128 connections (`wrk -t2 -c128`)*: *`108,698 req/s`* (`543,576` requests in `5.00s`), median latency `1.16 ms`, *p99 `1.30 ms`*
-* *4 workers (`--workers=4 --multishot --slots=256`), 128 connections (`wrk -t4 -c128`)*: *`493,136 req/s`* (`2,422,585` requests in `4.91s`), median latency *`258 µs`*, *p99 `384 µs`* — *4.54× throughput scaling* across 4 independent SPSC rings with zero cross-core lock contention.
+* *32 connections (`wrk -t2 -c32`)*:
+  - Lean `Std.Async.TCP` (`libuv`): `35,675 req/s`, median `870 µs`, p99 `1.50 ms`
+  - `lean-io-uring` (`--workers=1`): *`113,446 req/s`* (`3.18×` faster), median `268 µs`, *p99 `312 µs`* (`4.8×` lower tail latency)
+* *128 connections (`wrk -t2 -c128`)*:
+  - Lean `Std.Async.TCP` (`libuv`): `61,671 req/s`, median `2.05 ms`, p99 `2.75 ms`
+  - `lean-io-uring` (`--workers=1`): *`112,187 req/s`* (`1.82×` faster), median `1.11 ms`, *p99 `1.35 ms`*
+* *128 connections multi-core (`wrk -t4 -c128`)*:
+  - Lean `Std.Async.TCP` (`libuv`, single `uv_loop`): `57,562 req/s`, median `2.19 ms`, p99 `2.99 ms`
+  - `lean-io-uring` (`--workers=4 --multishot --slots=256`): *`486,207 req/s`* (*`8.45×` higher throughput*), median *`213 µs`*, *p99 `476 µs`* (*`6.3×` lower p99 latency*)

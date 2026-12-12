@@ -41,3 +41,7 @@ lean_exe urcp where
 lean_exe http_echo where
   srcDir := "examples"
   root := `HttpEcho
+
+lean_exe http_echo_libuv where
+  srcDir := "examples"
+  root := `HttpEchoLibuv
