@@ -7,6 +7,9 @@ import Uring.Spec.Multishot
 import Uring.Spec.BufferRing
 import Uring.Spec.Sqpoll
 import Uring.Spec.Switch
+import Uring.Spec.EndToEnd
+import Uring.Spec.Witnesses
+import Uring.Spec.Claims
 
 open Verso.Genre Manual
 open Uring.Spec
@@ -248,3 +251,40 @@ drain-and-cleanup termination under weak fairness (`T12c`).
 {docstring T12b_switch_cleanup_lifo_order}
 
 {docstring T12c_switch_bounded_drain_termination}
+
+# Capstone end-to-end composition (`Uring/Spec/EndToEnd.lean`, `Witnesses.lean`, `Claims.lean`)
+
+`EndToEnd.lean` plugs together the executable `CoreEngine`, the executable pinned buffer tracker
+`RegionState` (`RegionInv`), generational token freshness (`TableInv`, `TableFreshBound`), and
+the strict argument- and fence-checking weak-memory interpreter `RAExecState` into a single
+coupled transition system (`SystemStep` / `SystemReach`), discharging every internal invariant in
+one kernel-checked capstone theorem (`EndToEnd_system_safety`).
+
+{docstring RegionInv}
+
+{docstring TableInv}
+
+{docstring TableFreshBound}
+
+{docstring RAExecState}
+
+{docstring raExec_rejects_bad_sqe_slot}
+
+{docstring SystemState}
+
+{docstring SystemInv}
+
+{docstring EndToEnd_system_safety}
+
+To prove that every transition system is non-vacuous (inhabited by realistic traces),
+`Witnesses.lean` exhibits concrete reachable traces for all six transition systems, and
+`Claims.lean` locks the exact types of `T1–T12`, negative counterexamples, and witnesses at
+compile time.
+
+{docstring witness_raReach_roundtrip}
+
+{docstring witness_systemReach_sqpoll_roundtrip}
+
+{docstring witness_pbufReach_register_consume_recycle}
+
+{docstring witness_switchReach_full_lifecycle}

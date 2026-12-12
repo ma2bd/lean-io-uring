@@ -1,4 +1,5 @@
 import Uring
+import UringSpec
 import Main
 import Lean.Util.CollectAxioms
 import Lean.CoreM
@@ -6,9 +7,9 @@ import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
 
 /-!
-# Proof-Axiom & Runtime TCB Allowlist Audit
+# Proof-Axiom, Runtime TCB Allowlist, and Import-Purity Audit
 
-Checks two independent gates over the compiled `Uring` + `Main` environment:
+Checks three independent gates over the compiled `Uring` + `UringSpec` + `Main` environment:
 1. **Gate 1 — Proof Axioms:**
    - Every declaration in `Uring.Spec.*` (T1–T12, `ExecBridge`, `EndToEnd`, `Witnesses`, `Claims`)
      depends on no axiom beyond `propext`, `Classical.choice`, and `Quot.sound`.
@@ -16,10 +17,11 @@ Checks two independent gates over the compiled `Uring` + `Main` environment:
      `Lean.trustCompiler`, or any custom `axiom`.
 2. **Gate 2 — Runtime TCB Allowlist (`TCB.allowlist`):**
    - Walks every non-`Init`/`Std`/`Lean` declaration in `Uring` (runtime) and reachable from `main`,
-     recording every `@[extern]`, `@[implemented_by]` (including `partial def` targets),
-     `opaque`, `unsafe`, and custom `axiom`.
-   - Compares the sorted set **exactly** against the checked-in `TCB.allowlist` file so no PR
-     can silently add or hide an FFI shim, `@[implemented_by]` escape, `partial`, or `unsafe` decl.
+     recording every `@[extern]`, `@[implemented_by]`, `opaque`, `partial`, `unsafe`, and custom `axiom`.
+   - Compares the sorted set **exactly** against `TCB.allowlist` (zero unapproved, zero stale).
+3. **Gate 3 — Spec / Runtime Boundary Purity:**
+   - Verifies that NO `Uring.Spec.*` module transitively imports `Uring.FFI` (`@[extern]` C bindings).
+   - Verifies that the runtime library root `Uring` does NOT transitively import any `Uring.Spec.*` module.
 
 Run after building with: `lake env lean Audit.lean`
 -/
@@ -156,5 +158,39 @@ def loadAllowlist (path : System.FilePath) : IO (Array String) := do
       IO.eprintln s!"runtime TCB audit (STALE in TCB.allowlist): {e}"
     throwError s!"runtime TCB audit failed: {unapproved.size} unapproved, {stale.size} stale entries"
 
+  -- =========================================================================
+  -- Gate 3: Spec / Runtime Import-Graph Boundary Purity
+  -- =========================================================================
+  let mdata := env.header.moduleData
+  let mnames := env.header.moduleNames
+  let mut idxOf : Std.HashMap Name Nat := {}
+  for h : i in [0:mnames.size] do
+    idxOf := idxOf.insert mnames[i] i
+
+  let transitiveImports (root : Name) : NameSet := Id.run do
+    let mut seen : NameSet := {}
+    let mut stack : List Name := [root]
+    while !stack.isEmpty do
+      let cur :: rest := stack | break
+      stack := rest
+      if seen.contains cur then continue
+      seen := seen.insert cur
+      if let some i := idxOf[cur]? then
+        if h : i < mdata.size then
+          for imp in mdata[i].imports do
+            if !seen.contains imp.module then
+              stack := imp.module :: stack
+    return seen
+
+  let specDeps := transitiveImports `UringSpec
+  if specDeps.contains `Uring.FFI then
+    throwError "boundary purity audit failed: `UringSpec` transitively imports `Uring.FFI` (@[extern])"
+
+  let runtimeDeps := transitiveImports `Uring
+  let leakedSpecs := runtimeDeps.toList.filter fun m => (`Uring.Spec).isPrefixOf m
+  if !leakedSpecs.isEmpty then
+    throwError s!"boundary purity audit failed: runtime root `Uring` imports proof modules {leakedSpecs}"
+
   IO.println s!"axiom audit: {checkedAll} Uring+Main declarations (0 sorry/unsafe/custom-axiom), {checkedSpec} Uring.Spec declarations (none beyond {allowedProofAxioms})"
   IO.println s!"runtime TCB audit: {sortedDiscovered.size} entries match TCB.allowlist exactly (0 unapproved, 0 stale)"
+  IO.println "boundary purity audit: `UringSpec` has 0 `Uring.FFI` imports; runtime `Uring` has 0 `Uring.Spec` imports"

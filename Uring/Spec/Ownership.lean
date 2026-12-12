@@ -15,7 +15,7 @@
     - T5e: `InFlightTable.insert` + `complete` round-trip returns the exact stored entry.
     - T5f: Re-completing an already-completed token is always rejected (generational ABA prevention).
 -/
-import Uring.Region
+import Uring.RegionState
 import Uring.Core
 
 namespace Uring.Spec

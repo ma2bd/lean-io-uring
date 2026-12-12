@@ -42,7 +42,7 @@ jobs:
       - name: Build Lean library, proofs, tests, and demos (zero warnings)
         uses: leanprover/lean-action@v1
         with:
-          build-args: uring_m0_test urcp http_echo http_echo_libuv
+          build-args: Uring UringSpec uring_m0_test urcp http_echo http_echo_libuv
 
       - name: Run simulator and Linux io_uring test suite
         run: lake test
@@ -53,6 +53,7 @@ jobs:
       - name: Replay compiled oleans through independent kernel checker (leanchecker)
         run: |
           lake env leanchecker Uring
+          lake env leanchecker UringSpec
           lake env leanchecker Main
 
       - name: Cache Verso manual dependencies and build artifacts
@@ -102,7 +103,7 @@ jobs:
           EOF
           cd docbuild
           lake update io-uring
-          lake build Uring:docs
+          lake build Uring:docs UringSpec:docs
           cd ..
           rm -rf doc/_out/html-multi/api
           cp -r docbuild/.lake/build/doc doc/_out/html-multi/api

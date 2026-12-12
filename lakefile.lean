@@ -16,7 +16,13 @@ package «io-uring» where
   ]
 
 lean_lib «Uring» where
-  -- Precompile modules only if needed; default native compilation links extern_lib
+  -- Runtime library root (strictly excludes `Uring.Spec.*` proof modules)
+  roots := #[`Uring]
+
+lean_lib «UringSpec» where
+  -- Pure formal specifications & mechanized proofs (zero `@[extern]` / `Uring.FFI` imports)
+  roots := #[`UringSpec]
+  globs := #[.one `UringSpec, .submodules `Uring.Spec]
 
 target uring_shim.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "uring_shim.o"

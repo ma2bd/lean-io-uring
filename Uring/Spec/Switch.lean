@@ -18,7 +18,7 @@
       pool fits in `UInt32`, there exists a finite drain-and-cleanup trace reaching `exited`
       (reusing `T7_drain_terminates`).
 -/
-import Uring.Region
+import Uring.RegionState
 import Uring.Spec.Ownership
 
 namespace Uring.Spec

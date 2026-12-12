@@ -7,7 +7,7 @@
 -/
 import Uring.ABI
 import Uring.RingMem
-import Uring.Region
+import Uring.RegionState
 
 namespace Uring
 
