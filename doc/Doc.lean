@@ -26,7 +26,8 @@ weak-memory formal specification and machine-checked proofs in pure Lean 4.
 It describes the development *as it is*. Every Lean declaration referenced below is checked at
 build time: rename or alter a definition or theorem and this manual stops compiling. Every
 statement and description is pulled live from the source via `{docstring}` so prose and code
-cannot drift apart.
+cannot drift apart. For the complete searchable symbol index of every module and declaration in
+`Uring.*`, see the [doc-gen4 API reference](https://ma2bd.github.io/lean-io-uring/api/).
 
 # Architectural principle
 
