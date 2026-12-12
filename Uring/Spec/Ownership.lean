@@ -515,4 +515,401 @@ theorem T5f_table_complete_rejects_duplicate_or_aba {α : Type}
         · exact ⟨_, rfl⟩
   · simp at hComp
 
+/-! ### Part C: Structural Invariants for `RegionState` (`RegionInv`) & `InFlightTable` (`TableInv`) -/
+
+/-- Helper: mapping `UInt32.ofNat` over `List.range n` with `n ≤ UInt32.size` produces a duplicate-free list. -/
+private theorem nodup_map_uint32_range {n : Nat} (hBound : n ≤ UInt32.size) :
+    ((List.range n).map UInt32.ofNat).Nodup := by
+  induction n with
+  | zero => simp
+  | succ k ih =>
+    rw [List.range_succ, List.map_append, List.map_singleton, List.nodup_append]
+    refine ⟨ih (by omega), by simp, ?_⟩
+    intro x hx y hy hEq
+    simp only [List.mem_singleton] at hy
+    subst hy
+    obtain ⟨i, hiRange, rfl⟩ := List.mem_map.mp hx
+    have hiLt : i < k := List.mem_range.mp hiRange
+    have hkLt : k < UInt32.size := by omega
+    have hiLtSz : i < UInt32.size := Nat.lt_trans hiLt hkLt
+    have hNat := congrArg UInt32.toNat hEq
+    rw [UInt32.toNat_ofNat', UInt32.toNat_ofNat',
+        Nat.mod_eq_of_lt hiLtSz, Nat.mod_eq_of_lt hkLt] at hNat
+    omega
+
+/-- Structural invariant on `RegionState` ensuring `freeList` is duplicate-free and contains
+    only genuinely `.free` in-bounds slots (so `alloc` can never return a kernel-owned or
+    already-user-owned buffer slot). -/
+structure RegionInv (rs : RegionState) : Prop where
+  /-- No slot index appears twice on the free list. -/
+  freeNodup : rs.freeList.Nodup
+  /-- Every index on `freeList` is in bounds and currently in state `.free`. -/
+  freeValid : ∀ idx ∈ rs.freeList, ∃ h : idx.toNat < rs.states.size, rs.states[idx.toNat] = .free
+  /-- Arena size fits within 32-bit `SlotId` indices (`≤ 2^32`). -/
+  sizeBound : rs.states.size ≤ UInt32.size
+
+theorem RegionInv.init (slotCount : Nat) (slotSize : UInt32) (registered : Bool := false)
+    (hBound : slotCount ≤ UInt32.size) :
+    RegionInv (RegionState.init slotCount slotSize registered) where
+  freeNodup := nodup_map_uint32_range hBound
+  freeValid := by
+    intro idx hMem
+    obtain ⟨i, hiRange, rfl⟩ := List.mem_map.mp hMem
+    have hiLt : i < slotCount := List.mem_range.mp hiRange
+    have hToNat : (UInt32.ofNat i).toNat = i := by
+      rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hiLt hBound)]
+    refine ⟨by simp [RegionState.init, hToNat, hiLt], ?_⟩
+    simp [RegionState.init, hToNat]
+  sizeBound := by simpa [RegionState.init] using hBound
+
+theorem RegionInv.alloc {rs rs' : RegionState} {s : SlotId}
+    (hInv : RegionInv rs) (hAlloc : rs.alloc = some (s, rs')) :
+    RegionInv rs' ∧ rs.stateOf s = some .free ∧ rs'.stateOf s = some .userOwned := by
+  unfold RegionState.alloc at hAlloc
+  cases hFl : rs.freeList with
+  | nil => simp [hFl] at hAlloc
+  | cons idx rest =>
+    simp only [hFl] at hAlloc
+    split at hAlloc
+    · rename_i hLt
+      simp only [Option.some.injEq, Prod.mk.injEq] at hAlloc
+      rcases hAlloc with ⟨rfl, rfl⟩
+      have hNodup := List.nodup_cons.mp (hFl ▸ hInv.freeNodup)
+      obtain ⟨_, hWasFree⟩ := hInv.freeValid idx (by rw [hFl]; exact List.mem_cons_self)
+      refine ⟨⟨hNodup.2, ?_, by simpa using hInv.sizeBound⟩, ?_, ?_⟩
+      · intro j hj
+        have hjNe : j ≠ idx := fun hEq => hNodup.1 (hEq ▸ hj)
+        have hIdxNe : idx.toNat ≠ j.toNat := fun hE => hjNe (UInt32.toNat_inj.mp hE.symm)
+        obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j (by rw [hFl]; exact List.mem_cons_of_mem idx hj)
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hIdxNe, hjFree]
+      · unfold RegionState.stateOf; simp [hLt, hWasFree]
+      · unfold RegionState.stateOf; simp [hLt]
+    · simp at hAlloc
+
+theorem RegionInv.markInFlight {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
+    (hInv : RegionInv rs) (hMark : rs.markInFlight s tok = .ok rs') :
+    RegionInv rs' := by
+  unfold RegionState.markInFlight at hMark
+  split at hMark
+  · rename_i hLt
+    cases hEq : rs.states[s.index.toNat] with
+    | userOwned =>
+      simp only [hEq, Except.ok.injEq] at hMark
+      subst hMark
+      refine ⟨hInv.freeNodup, ?_, by simpa using hInv.sizeBound⟩
+      intro j hj
+      obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j hj
+      have hNe : s.index.toNat ≠ j.toNat := by
+        intro hE
+        have hSt : rs.states[s.index.toNat] = rs.states[j.toNat] := by simp [hE]
+        rw [hEq, hjFree] at hSt; cases hSt
+      refine ⟨by simpa using hjLt, ?_⟩
+      simp [Array.getElem_set, hNe, hjFree]
+    | free => simp [hEq] at hMark
+    | kernelInFlight _ => simp [hEq] at hMark
+    | cancelling _ => simp [hEq] at hMark
+  · simp at hMark
+
+theorem RegionInv.markCancelling {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
+    (hInv : RegionInv rs) (hCancel : rs.markCancelling s tok = .ok rs') :
+    RegionInv rs' := by
+  unfold RegionState.markCancelling at hCancel
+  split at hCancel
+  · rename_i hLt
+    cases hEq : rs.states[s.index.toNat] with
+    | kernelInFlight t =>
+      simp only [hEq] at hCancel
+      by_cases hTok : (t == tok) = true
+      · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hCancel
+        subst hCancel
+        refine ⟨hInv.freeNodup, ?_, by simpa using hInv.sizeBound⟩
+        intro j hj
+        obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j hj
+        have hNe : s.index.toNat ≠ j.toNat := by
+          intro hE
+          have hSt : rs.states[s.index.toNat] = rs.states[j.toNat] := by simp [hE]
+          rw [hEq, hjFree] at hSt; cases hSt
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hNe, hjFree]
+      · simp [hTok] at hCancel
+    | free => simp [hEq] at hCancel
+    | userOwned => simp [hEq] at hCancel
+    | cancelling _ => simp [hEq] at hCancel
+  · simp at hCancel
+
+theorem RegionInv.reclaimFromKernel {rs rs' : RegionState} {s : SlotId} {tok : UInt64}
+    (hInv : RegionInv rs) (hRec : rs.reclaimFromKernel s tok = .ok rs') :
+    RegionInv rs' := by
+  unfold RegionState.reclaimFromKernel at hRec
+  split at hRec
+  · rename_i hLt
+    cases hEq : rs.states[s.index.toNat] with
+    | kernelInFlight t =>
+      simp only [hEq] at hRec
+      by_cases hTok : (t == tok) = true
+      · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
+        subst hRec
+        refine ⟨hInv.freeNodup, ?_, by simpa using hInv.sizeBound⟩
+        intro j hj
+        obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j hj
+        have hNe : s.index.toNat ≠ j.toNat := by
+          intro hE
+          have hSt : rs.states[s.index.toNat] = rs.states[j.toNat] := by simp [hE]
+          rw [hEq, hjFree] at hSt; cases hSt
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hNe, hjFree]
+      · simp [hTok] at hRec
+    | cancelling t =>
+      simp only [hEq] at hRec
+      by_cases hTok : (t == tok) = true
+      · simp only [hTok, ↓reduceIte, Except.ok.injEq] at hRec
+        subst hRec
+        refine ⟨hInv.freeNodup, ?_, by simpa using hInv.sizeBound⟩
+        intro j hj
+        obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j hj
+        have hNe : s.index.toNat ≠ j.toNat := by
+          intro hE
+          have hSt : rs.states[s.index.toNat] = rs.states[j.toNat] := by simp [hE]
+          rw [hEq, hjFree] at hSt; cases hSt
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hNe, hjFree]
+      · simp [hTok] at hRec
+    | free => simp [hEq] at hRec
+    | userOwned => simp [hEq] at hRec
+  · simp at hRec
+
+theorem RegionInv.release {rs rs' : RegionState} {s : SlotId}
+    (hInv : RegionInv rs) (hRel : rs.release s = .ok rs') :
+    RegionInv rs' := by
+  unfold RegionState.release at hRel
+  split at hRel
+  · rename_i hLt
+    cases hEq : rs.states[s.index.toNat] with
+    | userOwned =>
+      simp only [hEq, Except.ok.injEq] at hRel
+      subst hRel
+      have hNotInFree : s.index ∉ rs.freeList := by
+        intro hMem
+        obtain ⟨_, hFree⟩ := hInv.freeValid s.index hMem
+        rw [hEq] at hFree
+        cases hFree
+      refine ⟨List.nodup_cons.mpr ⟨hNotInFree, hInv.freeNodup⟩, ?_, by simpa using hInv.sizeBound⟩
+      intro j hj
+      simp only [List.mem_cons] at hj
+      rcases hj with rfl | hjOld
+      · exact ⟨by simpa using hLt, by simp⟩
+      · obtain ⟨hjLt, hjFree⟩ := hInv.freeValid j hjOld
+        have hNe : s.index.toNat ≠ j.toNat := by
+          intro hE
+          have hSt : rs.states[s.index.toNat] = rs.states[j.toNat] := by simp [hE]
+          rw [hEq, hjFree] at hSt; cases hSt
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hNe, hjFree]
+    | free => simp [hEq] at hRel
+    | kernelInFlight _ => simp [hEq] at hRel
+    | cancelling _ => simp [hEq] at hRel
+  · simp at hRel
+
+/-- Structural invariant on `InFlightTable`: `freeList` has no duplicates and only points to
+    in-bounds slots whose `entry` is currently `none`. -/
+structure TableInv {α : Type} (t : InFlightTable α) : Prop where
+  /-- No slot index appears twice on the table free list. -/
+  freeNodup : t.freeList.Nodup
+  /-- Every index on `freeList` is in bounds and currently unoccupied (`entry = none`). -/
+  freeEmpty : ∀ idx ∈ t.freeList, ∃ h : idx.toNat < t.slots.size, t.slots[idx.toNat].entry = none
+  /-- Table capacity fits within 32-bit slot indices (`≤ 2^32`). -/
+  sizeBound : t.slots.size ≤ UInt32.size
+
+/--
+  Trace-scoped generational freshness invariant linking `InFlightTable` to the global
+  `submitted` token history of `RAWorld`:
+  Every previously submitted token `tok ∈ submitted` either has a strictly older generation
+  than its slot's current generation, OR currently occupies that slot (`entry.isSome = true`
+  with matching generation). Consequently, any slot popped from `freeList` (`entry = none`)
+  is provably guaranteed to mint a token `tok ∉ submitted`!
+-/
+def TableFreshBound {α : Type} (t : InFlightTable α) (submitted : List UInt64) : Prop :=
+  ∀ tok ∈ submitted,
+    ∃ h : (UserData.slotIndex tok).toNat < t.slots.size,
+      (UserData.generation tok).toNat < t.slots[(UserData.slotIndex tok).toNat].generation.toNat ∨
+      (t.slots[(UserData.slotIndex tok).toNat].generation = UserData.generation tok ∧
+       t.slots[(UserData.slotIndex tok).toNat].entry.isSome = true)
+
+theorem TableInv.init {α : Type} (cap : Nat) (hBound : cap ≤ UInt32.size) :
+    TableInv (InFlightTable.init (α := α) cap) where
+  freeNodup := nodup_map_uint32_range hBound
+  freeEmpty := by
+    intro idx hMem
+    obtain ⟨i, hiRange, rfl⟩ := List.mem_map.mp hMem
+    have hiLt : i < cap := List.mem_range.mp hiRange
+    have hToNat : (UInt32.ofNat i).toNat = i := by
+      rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hiLt hBound)]
+    refine ⟨by simp [InFlightTable.init, hToNat, hiLt], ?_⟩
+    simp [InFlightTable.init, hToNat]
+  sizeBound := by simpa [InFlightTable.init] using hBound
+
+theorem TableFreshBound.init {α : Type} (cap : Nat) :
+    TableFreshBound (InFlightTable.init (α := α) cap) [] := by
+  intro tok hMem
+  cases hMem
+
+/--
+  **Executable Generational Token Freshness Theorem:**
+  Whenever `t.insert entry = some (tok, t')` succeeds under `TableInv t` and
+  `TableFreshBound t submitted`:
+    1. `tok` is strictly fresh (`tok ∉ submitted`) — discharging the `RAWorld` uniqueness premise;
+    2. `TableInv t'` is preserved; and
+    3. `TableFreshBound t' (tok :: submitted)` is preserved.
+-/
+theorem TableInv.insert_fresh {α : Type} {t t' : InFlightTable α} {entry : InFlightEntry α}
+    {tok : UInt64} {submitted : List UInt64}
+    (hInv : TableInv t) (hFreshB : TableFreshBound t submitted)
+    (hIns : t.insert entry = some (tok, t')) :
+    tok ∉ submitted ∧ TableInv t' ∧ TableFreshBound t' (tok :: submitted) := by
+  unfold InFlightTable.insert at hIns
+  cases hFl : t.freeList with
+  | nil => simp [hFl] at hIns
+  | cons idx rest =>
+    simp only [hFl] at hIns
+    split at hIns
+    · rename_i hLt
+      simp only [Option.some.injEq, Prod.mk.injEq] at hIns
+      rcases hIns with ⟨rfl, rfl⟩
+      have hNodup := List.nodup_cons.mp (hFl ▸ hInv.freeNodup)
+      obtain ⟨_, hEmptyIdx⟩ := hInv.freeEmpty idx (by rw [hFl]; exact List.mem_cons_self)
+      have hTokFresh : UserData.pack t.slots[idx.toNat].generation idx ∉ submitted := by
+        intro hMem
+        obtain ⟨hxLt, hCase⟩ := hFreshB _ hMem
+        simp only [userData_pack_slotIndex, userData_pack_generation] at hCase
+        rcases hCase with hLtGen | ⟨_, hSome⟩
+        · omega
+        · simp [hEmptyIdx] at hSome
+      have hInv' : TableInv { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry },
+                              freeList := rest, inFlight := t.inFlight + 1 } := by
+        refine ⟨hNodup.2, ?_, by simpa using hInv.sizeBound⟩
+        intro j hj
+        have hjNe : j ≠ idx := fun hEq => hNodup.1 (hEq ▸ hj)
+        have hIdxNe : idx.toNat ≠ j.toNat := fun hE => hjNe (UInt32.toNat_inj.mp hE.symm)
+        obtain ⟨hjLt, hjEmp⟩ := hInv.freeEmpty j (by rw [hFl]; exact List.mem_cons_of_mem idx hj)
+        refine ⟨by simpa using hjLt, ?_⟩
+        simp [Array.getElem_set, hIdxNe, hjEmp]
+      have hFresh' : TableFreshBound
+          { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry },
+            freeList := rest, inFlight := t.inFlight + 1 }
+          (UserData.pack t.slots[idx.toNat].generation idx :: submitted) := by
+        intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hxOld
+        · refine ⟨by simp [userData_pack_slotIndex, hLt], ?_⟩
+          right
+          simp [userData_pack_slotIndex, userData_pack_generation]
+        · obtain ⟨hxLt, hxCase⟩ := hFreshB x hxOld
+          refine ⟨by simpa using hxLt, ?_⟩
+          by_cases hSame : (UserData.slotIndex x).toNat = idx.toNat
+          · rcases hxCase with hLtGen | ⟨_, hSome⟩
+            · left
+              have hSlotEq :
+                  (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry })[(UserData.slotIndex x).toNat]'(by simpa using hxLt) =
+                  { generation := t.slots[idx.toNat].generation, entry := some entry } := by
+                simp [hSame]
+              have hGenEq : t.slots[(UserData.slotIndex x).toNat].generation = t.slots[idx.toNat].generation := by
+                simp [hSame]
+              simpa [hSlotEq, hGenEq] using hLtGen
+            · exfalso
+              have hEntEq : t.slots[(UserData.slotIndex x).toNat].entry = t.slots[idx.toNat].entry := by
+                simp [hSame]
+              rw [hEntEq, hEmptyIdx] at hSome
+              cases hSome
+          · have hNe : idx.toNat ≠ (UserData.slotIndex x).toNat := fun hE => hSame hE.symm
+            simpa [Array.getElem_set, hNe] using hxCase
+      exact ⟨hTokFresh, hInv', hFresh'⟩
+    · simp at hIns
+
+/-- `InFlightTable.complete` preserves both `TableInv` and `TableFreshBound` under the
+    trace-scoped assumption that the completed slot's 32-bit generation counter has not
+    reached `UInt32.size - 1` (`< 2^32 - 1` reuses of that slot). -/
+theorem TableInv.complete_preserves {α : Type} {t t' : InFlightTable α} {entry : InFlightEntry α}
+    {tok : UInt64} {submitted : List UInt64}
+    (hInv : TableInv t) (hFreshB : TableFreshBound t submitted)
+    (hComp : t.complete tok = .ok (entry, t'))
+    (hNoGenWrap : ∀ (h : (UserData.slotIndex tok).toNat < t.slots.size),
+        t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UInt32.size) :
+    TableInv t' ∧ TableFreshBound t' submitted := by
+  unfold InFlightTable.complete at hComp
+  dsimp only at hComp
+  split at hComp
+  · rename_i hLt
+    by_cases hNe : (t.slots[(UserData.slotIndex tok).toNat].generation != UserData.generation tok) = true
+    · simp [hNe] at hComp
+    · simp only [hNe, Bool.false_eq_true, ↓reduceIte] at hComp
+      cases hEnt : t.slots[(UserData.slotIndex tok).toNat].entry with
+      | none => simp [hEnt] at hComp
+      | some e =>
+        simp only [hEnt, Except.ok.injEq, Prod.mk.injEq] at hComp
+        rcases hComp with ⟨_, rfl⟩
+        have hNotFree : UserData.slotIndex tok ∉ t.freeList := by
+          intro hMem
+          obtain ⟨_, hEmp⟩ := hInv.freeEmpty (UserData.slotIndex tok) hMem
+          rw [hEnt] at hEmp
+          cases hEmp
+        have hGenLt : t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UInt32.size :=
+          hNoGenWrap hLt
+        have hNextGt :
+            t.slots[(UserData.slotIndex tok).toNat].generation.toNat <
+            (InFlightTable.nextGen t.slots[(UserData.slotIndex tok).toNat].generation).toNat := by
+          unfold InFlightTable.nextGen
+          dsimp only
+          have hAddNat : (t.slots[(UserData.slotIndex tok).toNat].generation + 1).toNat =
+              t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 := by
+            rw [UInt32.toNat_add]
+            exact Nat.mod_eq_of_lt hGenLt
+          have hNeZero : (t.slots[(UserData.slotIndex tok).toNat].generation + 1 == 0) = false := by
+            cases hZ : (t.slots[(UserData.slotIndex tok).toNat].generation + 1 == 0)
+            · rfl
+            · exfalso
+              have hEq0 : (t.slots[(UserData.slotIndex tok).toNat].generation + 1).toNat = 0 :=
+                congrArg UInt32.toNat (beq_iff_eq.mp hZ)
+              omega
+          simp only [hNeZero, Bool.false_eq_true, ↓reduceIte, hAddNat]
+          omega
+        refine ⟨⟨List.nodup_cons.mpr ⟨hNotFree, hInv.freeNodup⟩, ?_, by simpa using hInv.sizeBound⟩, ?_⟩
+        · intro j hj
+          simp only [List.mem_cons] at hj
+          rcases hj with rfl | hjOld
+          · exact ⟨by simpa using hLt, by simp⟩
+          · obtain ⟨hjLt, hjEmp⟩ := hInv.freeEmpty j hjOld
+            have hIdxNe : (UserData.slotIndex tok).toNat ≠ j.toNat := by
+              intro hE
+              have hSt : t.slots[(UserData.slotIndex tok).toNat].entry = t.slots[j.toNat].entry := by
+                simp [hE]
+              rw [hEnt, hjEmp] at hSt; cases hSt
+            refine ⟨by simpa using hjLt, ?_⟩
+            simp [Array.getElem_set, hIdxNe, hjEmp]
+        · intro x hx
+          obtain ⟨hxLt, hxCase⟩ := hFreshB x hx
+          refine ⟨by simpa using hxLt, ?_⟩
+          by_cases hSame : (UserData.slotIndex x).toNat = (UserData.slotIndex tok).toNat
+          · left
+            have hNewGen :
+                ((t.slots.set (UserData.slotIndex tok).toNat
+                  { generation := InFlightTable.nextGen t.slots[(UserData.slotIndex tok).toNat].generation, entry := none })[(UserData.slotIndex x).toNat]'(by simpa using hxLt)).generation =
+                InFlightTable.nextGen t.slots[(UserData.slotIndex tok).toNat].generation := by
+              simp [hSame]
+            have hOldGenEq :
+                t.slots[(UserData.slotIndex x).toNat].generation =
+                t.slots[(UserData.slotIndex tok).toNat].generation := by
+              simp [hSame]
+            rw [hNewGen]
+            rcases hxCase with hLtG | ⟨hEqG, _⟩
+            · rw [hOldGenEq] at hLtG
+              omega
+            · rw [hOldGenEq] at hEqG
+              have hNatEq := congrArg UInt32.toNat hEqG
+              omega
+          · have hIdxNe : (UserData.slotIndex tok).toNat ≠ (UserData.slotIndex x).toNat :=
+              fun hE => hSame hE.symm
+            simpa [Array.getElem_set, hIdxNe] using hxCase
+  · simp at hComp
+
 end Uring.Spec

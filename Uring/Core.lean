@@ -187,7 +187,8 @@ def init (capacity : Nat) : InFlightTable α :=
 
 def capacity (t : InFlightTable α) : Nat := t.slots.size
 
-private def nextGen (g : UInt32) : UInt32 :=
+/-- Increment a 32-bit slot generation counter, skipping `0` on wrap-around (`0 → 1`). -/
+def nextGen (g : UInt32) : UInt32 :=
   let g' := g + 1
   if g' == 0 then 1 else g'
 

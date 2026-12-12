@@ -17,3 +17,4 @@ import Uring.Spec.Multishot
 import Uring.Spec.BufferRing
 import Uring.Spec.Sqpoll
 import Uring.Spec.Switch
+import Uring.Spec.EndToEnd
