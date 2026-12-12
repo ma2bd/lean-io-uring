@@ -59,6 +59,9 @@ opaque loadSqHeadAcquire (ring : @& RawRing) : BaseIO UInt32
 @[extern "lean_uring_sq_store_tail_release"]
 opaque storeSqTailRelease (ring : @& RawRing) (val : UInt32) : BaseIO Unit
 
+@[extern "lean_uring_full_fence"]
+opaque fullFence (ring : @& RawRing) : BaseIO Unit
+
 @[extern "lean_uring_sq_load_flags_acquire"]
 opaque loadSqFlagsAcquire (ring : @& RawRing) : BaseIO UInt32
 
@@ -289,6 +292,7 @@ instance : RingMem LinuxM where
   cqGeometry := return (← read).cqGeometry
   loadSqHeadAcquire := do RawRing.loadSqHeadAcquire (← read).raw
   storeSqTailRelease v := do RawRing.storeSqTailRelease (← read).raw v
+  fullFence := do RawRing.fullFence (← read).raw
   loadSqFlagsAcquire := do RawRing.loadSqFlagsAcquire (← read).raw
   loadCqTailAcquire := do RawRing.loadCqTailAcquire (← read).raw
   storeCqHeadRelease v := do RawRing.storeCqHeadRelease (← read).raw v

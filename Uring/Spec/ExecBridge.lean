@@ -134,6 +134,7 @@ instance (sqG cqG : RingGeometry) : RingMem (RAExecM sqG cqG) where
     sqPublishedTail     := w.userSqTail
     sqTailReleaseView := w.userSqView
   }
+  fullFence := pure ()
   loadSqFlagsAcquire := do
     let w ← get
     return if w.overflow.isEmpty then 0 else SqFlags.cqOverflow
@@ -524,16 +525,25 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     have hRun : (st.submitAndWait (m := RAExecM sqG cqG) minComplete sqpoll).run w = (.ok (0, st3), w3) := by
       unfold RingState.submitAndWait
       by_cases hP : st.pendingSubmit > 0
-      · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
-                   RingMem.storeSqTailRelease, RingMem.loadSqFlagsAcquire,
-                   RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
-                   modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
-                   get, getThe, MonadStateOf.get, StateT.get]
-        dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
-        simp only [hP, ↓reduceIte] at hEnter
-        simp only [hEnter, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
-        simp only [st3, st1, w3, w2, w1, hP, ↓reduceIte]
-        rfl
+      · cases sqpoll
+        · simp only [hP, ↓reduceIte, Bool.false_eq_true, bind, StateT.bind, pure, StateT.pure, StateT.run,
+                     RingMem.storeSqTailRelease, RingMem.loadSqFlagsAcquire,
+                     RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
+                     modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
+                     get, getThe, MonadStateOf.get, StateT.get]
+          dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
+          simp only [hP, ↓reduceIte, Bool.false_eq_true] at hEnter
+          simp only [hEnter, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
+          simp only [st3, st1, w3, w2, w1, hP, ↓reduceIte]; rfl
+        · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
+                     RingMem.storeSqTailRelease, RingMem.fullFence, RingMem.loadSqFlagsAcquire,
+                     RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
+                     modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
+                     get, getThe, MonadStateOf.get, StateT.get]
+          dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
+          simp only [hP, ↓reduceIte] at hEnter
+          simp only [hEnter, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
+          simp only [st3, st1, w3, w2, w1, hP, ↓reduceIte]; rfl
       · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
                    RingMem.loadSqFlagsAcquire,
                    RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
@@ -559,16 +569,25 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     have hRun : (st.submitAndWait (m := RAExecM sqG cqG) minComplete sqpoll).run w = (.ok (0, st2), w2) := by
       unfold RingState.submitAndWait
       by_cases hP : st.pendingSubmit > 0
-      · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
-                   RingMem.storeSqTailRelease, RingMem.loadSqFlagsAcquire,
-                   RingMem.loadCqTailAcquire,
-                   modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
-                   get, getThe, MonadStateOf.get, StateT.get]
-        dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
-        simp only [hP, ↓reduceIte] at hEnter
-        simp only [hEnter, Bool.not_false, ↓reduceIte]
-        simp only [st2, st1, w2, w1, hP, ↓reduceIte]
-        rfl
+      · cases sqpoll
+        · simp only [hP, ↓reduceIte, Bool.false_eq_true, bind, StateT.bind, pure, StateT.pure, StateT.run,
+                     RingMem.storeSqTailRelease, RingMem.loadSqFlagsAcquire,
+                     RingMem.loadCqTailAcquire,
+                     modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
+                     get, getThe, MonadStateOf.get, StateT.get]
+          dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
+          simp only [hP, ↓reduceIte, Bool.false_eq_true] at hEnter
+          simp only [hEnter, Bool.not_false, ↓reduceIte]
+          simp only [st2, st1, w2, w1, hP, ↓reduceIte]; rfl
+        · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
+                     RingMem.storeSqTailRelease, RingMem.fullFence, RingMem.loadSqFlagsAcquire,
+                     RingMem.loadCqTailAcquire,
+                     modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
+                     get, getThe, MonadStateOf.get, StateT.get]
+          dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1] at hEnter
+          simp only [hP, ↓reduceIte] at hEnter
+          simp only [hEnter, Bool.not_false, ↓reduceIte]
+          simp only [st2, st1, w2, w1, hP, ↓reduceIte]; rfl
       · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
                    RingMem.loadSqFlagsAcquire,
                    RingMem.loadCqTailAcquire,

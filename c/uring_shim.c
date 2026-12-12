@@ -281,6 +281,14 @@ LEAN_EXPORT lean_obj_res lean_uring_sq_store_tail_release(b_lean_obj_arg ring_ob
     return lean_box(0);
 }
 
+/* Full store-load memory barrier (`smp_mb`) required between `store(sq_tail)` and
+ * `load(sq_flags)` in `IORING_SETUP_SQPOLL` mode (Dekker wakeup protocol, T11a/T11b). */
+LEAN_EXPORT lean_obj_res lean_uring_full_fence(b_lean_obj_arg ring_obj) {
+    (void)ring_obj;
+    atomic_thread_fence(memory_order_seq_cst);
+    return lean_box(0);
+}
+
 LEAN_EXPORT uint32_t lean_uring_sq_load_flags_acquire(b_lean_obj_arg ring_obj) {
     return atomic_load_explicit(unbox_ring(ring_obj)->sq_flags, memory_order_acquire);
 }
@@ -937,15 +945,16 @@ LEAN_EXPORT uint32_t lean_uring_features(b_lean_obj_arg r) { (void)r; return 0; 
 LEAN_EXPORT uint8_t lean_uring_no_sqarray(b_lean_obj_arg r) { (void)r; return 0; }
 LEAN_EXPORT uint32_t lean_uring_sq_load_head_acquire(b_lean_obj_arg r) { (void)r; return 0; }
 LEAN_EXPORT lean_obj_res lean_uring_sq_store_tail_release(b_lean_obj_arg r, uint32_t v) { (void)r; (void)v; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_uring_full_fence(b_lean_obj_arg r) { (void)r; return lean_box(0); }
 LEAN_EXPORT uint32_t lean_uring_sq_load_flags_acquire(b_lean_obj_arg r) { (void)r; return 0; }
 LEAN_EXPORT uint32_t lean_uring_cq_load_tail_acquire(b_lean_obj_arg r) { (void)r; return 0; }
 LEAN_EXPORT lean_obj_res lean_uring_cq_store_head_release(b_lean_obj_arg r, uint32_t v) { (void)r; (void)v; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     b_lean_obj_arg r, uint32_t s, uint8_t op, uint8_t fl, uint16_t ip,
     uint32_t fd, uint64_t off, uint64_t addr, uint32_t len, uint32_t ofl,
-    uint64_t ud, uint16_t bi) {
+    uint64_t ud, uint16_t bi, uint32_t fi) {
     (void)r; (void)s; (void)op; (void)fl; (void)ip; (void)fd;
-    (void)off; (void)addr; (void)len; (void)ofl; (void)ud; (void)bi;
+    (void)off; (void)addr; (void)len; (void)ofl; (void)ud; (void)bi; (void)fi;
     return lean_box(0);
 }
 LEAN_EXPORT uint64_t lean_uring_cqe_user_data(b_lean_obj_arg r, uint32_t s) { (void)r; (void)s; return 0; }
@@ -969,6 +978,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_buffers(b_lean_obj_arg r, b_lean_ob
 LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg r) { (void)r; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_register_files(b_lean_obj_arg r, b_lean_obj_arg a) { (void)r; (void)a; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg r) { (void)r; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_register_file_alloc_range(b_lean_obj_arg r, uint32_t o, uint32_t l) { (void)r; (void)o; (void)l; return linux_only_err(); }
 LEAN_EXPORT uint32_t lean_uring_native_open_flags(uint32_t f) { return f; }
 LEAN_EXPORT lean_obj_res lean_uring_buf_ring_create(b_lean_obj_arg r, uint32_t e, uint32_t s, uint16_t g) {
     (void)r; (void)e; (void)s; (void)g; return linux_only_err();

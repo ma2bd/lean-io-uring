@@ -22,6 +22,10 @@ class RingMem (m : Type → Type) where
   loadSqHeadAcquire  : m UInt32
   /-- Atomic release store publishing userspace's `sq_tail` to the kernel. -/
   storeSqTailRelease : UInt32 → m Unit
+  /-- Full sequentially-consistent store-load memory barrier (`smp_mb` / `memory_order_seq_cst`),
+      required between `storeSqTailRelease` and `loadSqFlagsAcquire` in `IORING_SETUP_SQPOLL`
+      mode to enforce Dekker wakeup ordering (`T11a`/`T11b`). -/
+  fullFence          : m Unit
   /-- Atomic acquire load of `sq_flags` (`IORING_SQ_CQ_OVERFLOW`, `IORING_SQ_NEED_WAKEUP`). -/
   loadSqFlagsAcquire : m UInt32
   /-- Atomic acquire load of the kernel-updated `cq_tail` cursor. -/
@@ -115,6 +119,8 @@ def submitAndWait {m : Type → Type} [Monad m] [RingMem m]
   if toSubmit > 0 then
     RingMem.storeSqTailRelease st.sqTail
     st := { st with sqPublishedTail := st.sqTail }
+    if sqpoll then
+      RingMem.fullFence
   let sqFlags ← RingMem.loadSqFlagsAcquire
   let cqOverflow := (sqFlags &&& SqFlags.cqOverflow) != 0
   let needWakeup := sqpoll && ((sqFlags &&& SqFlags.needWakeup) != 0)

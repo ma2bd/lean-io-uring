@@ -122,6 +122,7 @@ instance : RingMem SimM where
   cqGeometry := return (← get).cqGeometry
   loadSqHeadAcquire := return (← get).sqHead
   storeSqTailRelease v := modify fun w => { w with sqTail := v }
+  fullFence := pure ()
   loadSqFlagsAcquire := return (← get).sqFlags
   loadCqTailAcquire := return (← get).cqTail
   storeCqHeadRelease v := modify fun w => { w with cqHead := v }
