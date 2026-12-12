@@ -1,0 +1,62 @@
+# Checked-in Runtime Trusted Computing Base (TCB) Allowlist for lean-io-uring.
+#
+# Verified in CI by `lake env lean Audit.lean` against every non-Init/Std declaration
+# in `Uring` (runtime) and transitively reachable from `Main.main`.
+#
+# Any PR adding a new `@[extern]`, `@[implemented_by]`, `opaque`, `partial`, `unsafe`,
+# or custom `axiom` MUST visibly update this file (and `unsafe` / custom `axiom` are
+# unconditionally rejected by `Audit.lean`).
+
+# --- C FFI bindings (`c/uring_shim.c` via `Uring/FFI.lean`) ---
+extern Uring.Posix.nativeOpenFlags
+extern Uring.RawBufferRing.create
+extern Uring.RawBufferRing.destroy
+extern Uring.RawBufferRing.readBytes
+extern Uring.RawBufferRing.recycle
+extern Uring.RawRegion.alloc
+extern Uring.RawRegion.free
+extern Uring.RawRegion.readBytes
+extern Uring.RawRegion.slotAddr
+extern Uring.RawRegion.writeBytes
+extern Uring.RawRing.close
+extern Uring.RawRing.cqEntries
+extern Uring.RawRing.cqeFlags
+extern Uring.RawRing.cqeResBits
+extern Uring.RawRing.cqeUserData
+extern Uring.RawRing.enter
+extern Uring.RawRing.features
+extern Uring.RawRing.fullFence
+extern Uring.RawRing.loadCqTailAcquire
+extern Uring.RawRing.loadSqFlagsAcquire
+extern Uring.RawRing.loadSqHeadAcquire
+extern Uring.RawRing.noSqArray
+extern Uring.RawRing.registerBuffers
+extern Uring.RawRing.registerFileAllocRange
+extern Uring.RawRing.registerFilesRaw
+extern Uring.RawRing.setup
+extern Uring.RawRing.sqEntries
+extern Uring.RawRing.storeCqHeadRelease
+extern Uring.RawRing.storeSqTailRelease
+extern Uring.RawRing.unregisterBuffers
+extern Uring.RawRing.unregisterFiles
+extern Uring.RawRing.writeSqeRaw
+extern _private.Uring.FFI.0.Uring.Posix.closeFdRaw
+extern _private.Uring.FFI.0.Uring.Posix.eventfdCreateRaw
+extern _private.Uring.FFI.0.Uring.Posix.eventfdSignalRaw
+extern _private.Uring.FFI.0.Uring.Posix.fileSizeRaw
+extern _private.Uring.FFI.0.Uring.Posix.ftruncateRaw
+extern _private.Uring.FFI.0.Uring.Posix.openFileRaw
+extern _private.Uring.FFI.0.Uring.Posix.pipeRaw
+extern _private.Uring.FFI.0.Uring.Posix.tcpConnectRaw
+extern _private.Uring.FFI.0.Uring.Posix.tcpListenRaw
+
+# --- Opaque external C pointer types (`Uring/FFI.lean`) ---
+opaque _private.Uring.FFI.0.Uring.RawBufferRingPointed
+opaque _private.Uring.FFI.0.Uring.RawRegionPointed
+opaque _private.Uring.FFI.0.Uring.RawRingPointed
+
+# --- Cooperative CPS backpressure retry loops (`Uring/Runtime.lean`) ---
+partial Uring.Reactor.submitCoreOp
+partial Uring.Reactor.submitLinkedPair
+partial Uring.Switch.submitChecked
+partial Uring.UringM.submitChecked

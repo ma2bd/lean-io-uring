@@ -105,7 +105,7 @@ def writeFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : U
   return res.toNatClampNeg
 
 /-- Write the complete `[0, len)` slice of a registered `SlotId` at `offset`, handling short writes. -/
-partial def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Unit := do
+def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Unit := do
   let r ← UringM.getReactor
   let baseAddr ← r.slotAddr slot
   let mut written : UInt32 := 0

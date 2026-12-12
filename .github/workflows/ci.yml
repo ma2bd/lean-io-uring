@@ -47,8 +47,13 @@ jobs:
       - name: Run simulator and Linux io_uring test suite
         run: lake test
 
-      - name: Run pure-axiom audit
+      - name: Run proof-axiom and runtime TCB allowlist audit
         run: lake env lean Audit.lean
+
+      - name: Replay compiled oleans through independent kernel checker (leanchecker)
+        run: |
+          lake env leanchecker Uring
+          lake env leanchecker Main
 
       - name: Cache Verso manual dependencies and build artifacts
         uses: actions/cache@v6

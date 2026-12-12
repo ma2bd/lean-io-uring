@@ -1,14 +1,25 @@
 import Uring
+import Main
 import Lean.Util.CollectAxioms
 import Lean.CoreM
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.ExternAttr
 
 /-!
-# The axiom audit
+# Proof-Axiom & Runtime TCB Allowlist Audit
 
-Checks two invariants over the compiled `Uring` environment:
-1. Every declaration in `Uring.Spec.*` (all formal specifications and mechanized proofs T1–T4)
-   depends on no axiom beyond `propext`, `Classical.choice`, and `Quot.sound`.
-2. No declaration anywhere in `Uring.*` uses `sorryAx` or `Lean.ofReduceBool`.
+Checks two independent gates over the compiled `Uring` + `Main` environment:
+1. **Gate 1 — Proof Axioms:**
+   - Every declaration in `Uring.Spec.*` (T1–T12, `ExecBridge`, `EndToEnd`, `Witnesses`, `Claims`)
+     depends on no axiom beyond `propext`, `Classical.choice`, and `Quot.sound`.
+   - No declaration anywhere in `Uring.*` or `Main` uses `sorryAx`, `Lean.ofReduceBool`,
+     `Lean.trustCompiler`, or any custom `axiom`.
+2. **Gate 2 — Runtime TCB Allowlist (`TCB.allowlist`):**
+   - Walks every non-`Init`/`Std`/`Lean` declaration in `Uring` (runtime) and reachable from `main`,
+     recording every `@[extern]`, `@[implemented_by]` (including `partial def` targets),
+     `opaque`, `unsafe`, and custom `axiom`.
+   - Compares the sorted set **exactly** against the checked-in `TCB.allowlist` file so no PR
+     can silently add or hide an FFI shim, `@[implemented_by]` escape, `partial`, or `unsafe` decl.
 
 Run after building with: `lake env lean Audit.lean`
 -/
@@ -26,16 +37,35 @@ def moduleOf (env : Environment) (c : Name) : Option Name :=
   | some idx => some env.header.moduleNames[idx.toNat]!
   | none => none
 
+def isStdRoot (n : Name) : Bool :=
+  let r := n.getRoot
+  r == `Init || r == `Std || r == `Lean || r == `IO || r == `System || r == `Lake
+
+def loadAllowlist (path : System.FilePath) : IO (Array String) := do
+  let text ← IO.FS.readFile path
+  let lines := text.splitOn "\n"
+    |>.map String.trimAscii
+    |>.map (fun s => s.toString)
+    |>.filter (fun l => !l.isEmpty && !l.startsWith "#")
+  return lines.toArray.qsort (· < ·)
+
 #eval show CoreM Unit from do
   let env ← getEnv
+
+  -- =========================================================================
+  -- Gate 1: Proof-Axiom Audit over Uring.* and Main
+  -- =========================================================================
   let mut checkedSpec := 0
   let mut checkedAll := 0
   let mut badSpec : Array (Name × Array Name) := #[]
   let mut badAny : Array (Name × Array Name) := #[]
+  let mut runtimeRoots : List Name := [`main]
+
   for (c, _) in env.constants.map₁.toList do
     if c.isInternal then continue
     let some m := moduleOf env c | continue
-    if !(`Uring).isPrefixOf m then continue
+    let inProject := (`Uring).isPrefixOf m || m == `Main
+    if !inProject then continue
     checkedAll := checkedAll + 1
     let axioms ← collectAxioms c
     let badA := axioms.filter fun a => forbiddenAnywhere.contains a
@@ -46,11 +76,85 @@ def moduleOf (env : Environment) (c : Name) : Option Name :=
       let badS := axioms.filter fun a => !allowedProofAxioms.contains a
       if !badS.isEmpty then
         badSpec := badSpec.push (c, badS)
-  if badSpec.isEmpty && badAny.isEmpty then
-    IO.println s!"axiom audit: {checkedAll} Uring declarations (0 sorry/unsafe), {checkedSpec} Uring.Spec declarations (none beyond {allowedProofAxioms})"
-  else
+    else
+      runtimeRoots := c :: runtimeRoots
+
+  if !badSpec.isEmpty || !badAny.isEmpty then
     for (c, ax) in badAny do
       IO.eprintln s!"axiom audit (forbidden): {c} depends on {ax}"
     for (c, ax) in badSpec do
       IO.eprintln s!"axiom audit (Uring.Spec): {c} depends on {ax}"
     throwError s!"axiom audit failed: {badAny.size} forbidden, {badSpec.size} spec violations"
+
+  -- =========================================================================
+  -- Gate 2: Runtime TCB Allowlist Walk (reachable from runtime roots + `main`)
+  -- =========================================================================
+  let mut visited : NameSet := {}
+  let mut queue : List Name := runtimeRoots
+  let mut discovered : Array String := #[]
+  let mut hardErrors : Array String := #[]
+
+  while !queue.isEmpty do
+    let name :: rest := queue | break
+    queue := rest
+    if visited.contains name then continue
+    visited := visited.insert name
+    if isStdRoot name then continue
+    let some info := env.find? name | continue
+    let some m := moduleOf env name | continue
+    if !((`Uring).isPrefixOf m || m == `Main) then continue
+
+    if isExtern env name then
+      discovered := discovered.push s!"extern {name}"
+    else if let some impl := Compiler.getImplementedBy? env name then
+      -- Skip compiler-generated `inductive` tag getters (`Foo.ctorIdx -> Foo.ctorIdx._impl`)
+      let isCompilerCtorIdx := name.toString.endsWith ".ctorIdx" && impl == name ++ `_impl
+      if !isCompilerCtorIdx then
+        if impl.toString.endsWith "._unsafe_rec" then
+          discovered := discovered.push s!"partial {name}"
+        else
+          discovered := discovered.push s!"implemented_by {name} -> {impl}"
+    else
+      match info with
+      | .axiomInfo _ =>
+        hardErrors := hardErrors.push s!"custom axiom: {name}"
+      | .opaqueInfo _ =>
+        if env.contains (name ++ `_unsafe_rec) then
+          discovered := discovered.push s!"partial {name}"
+        else
+          discovered := discovered.push s!"opaque {name}"
+      | _ =>
+        if info.isUnsafe && !name.toString.endsWith "._unsafe_rec" then
+          hardErrors := hardErrors.push s!"unsafe decl: {name}"
+
+    for dep in info.type.getUsedConstants do
+      if !visited.contains dep then queue := dep :: queue
+    if let some val := info.value? then
+      for dep in val.getUsedConstants do
+        if !visited.contains dep then queue := dep :: queue
+
+  if !hardErrors.isEmpty then
+    for e in hardErrors do IO.eprintln s!"runtime TCB audit (forbidden): {e}"
+    throwError s!"runtime TCB audit failed with {hardErrors.size} forbidden declarations"
+
+  let sortedDiscovered := discovered.qsort (· < ·)
+  let allowlistPath : System.FilePath := "TCB.allowlist"
+  if !(← allowlistPath.pathExists) then
+    IO.println "=== Discovered Runtime TCB Entries ==="
+    for entry in sortedDiscovered do
+      IO.println entry
+    throwError "TCB.allowlist not found; create TCB.allowlist with the approved entries above"
+
+  let allowed ← loadAllowlist allowlistPath
+  let unapproved := sortedDiscovered.filter fun e => !allowed.contains e
+  let stale := allowed.filter fun e => !sortedDiscovered.contains e
+
+  if !unapproved.isEmpty || !stale.isEmpty then
+    for e in unapproved do
+      IO.eprintln s!"runtime TCB audit (UNAPPROVED): {e}"
+    for e in stale do
+      IO.eprintln s!"runtime TCB audit (STALE in TCB.allowlist): {e}"
+    throwError s!"runtime TCB audit failed: {unapproved.size} unapproved, {stale.size} stale entries"
+
+  IO.println s!"axiom audit: {checkedAll} Uring+Main declarations (0 sorry/unsafe/custom-axiom), {checkedSpec} Uring.Spec declarations (none beyond {allowedProofAxioms})"
+  IO.println s!"runtime TCB audit: {sortedDiscovered.size} entries match TCB.allowlist exactly (0 unapproved, 0 stale)"

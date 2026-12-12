@@ -18,3 +18,5 @@ import Uring.Spec.BufferRing
 import Uring.Spec.Sqpoll
 import Uring.Spec.Switch
 import Uring.Spec.EndToEnd
+import Uring.Spec.Witnesses
+import Uring.Spec.Claims

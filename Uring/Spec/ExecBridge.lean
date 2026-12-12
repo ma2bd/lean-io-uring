@@ -473,10 +473,13 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
     s'.world.submitted = s.world.submitted ∧
     match res with
     | none            => RingSync { st with cqTail := UInt32.ofNat s.world.cqTail } s'.world ∧
-                         s'.world.cqHead = s'.world.cqTail
+                         s'.world.cqHead = s'.world.cqTail ∧
+                         s'.world.cqHead = s.world.cqHead ∧
+                         s'.world.cqTail = s.world.cqTail
     | some (cqe, st') => RingSync st' s'.world ∧
                          cqe = (s.world.cqMem (cqG.slot (UInt32.ofNat s.world.cqHead))).latestValue ∧
-                         s'.world.cqHead = s.world.cqHead + 1 := by
+                         s'.world.cqHead = s.world.cqHead + 1 ∧
+                         s'.world.reaped = cqe :: s.world.reaped := by
   let w := s.world
   have hReadyEq := hSync.cachedCqReady_eq hInv
   by_cases hZero : (st.cachedCqReady == 0) = true
@@ -510,7 +513,7 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
         simp only [hZero1, ↓reduceIte]
         rfl
       rw [hRun]
-      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, rfl, hSync1, hEmpty⟩
+      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, rfl, hSync1, hEmpty, rfl, rfl⟩
     · have hAvail1 : w1.cqHead < w1.userCachedCqTail := by
         have hNe0 : st1.cachedCqReady ≠ 0 := by intro hE; apply hZero1; simp [hE]
         omega
@@ -554,9 +557,9 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
         dsimp only
         rw [raExec_storeCqHead_eq s1 hNextHeadEq]
       rw [hRun]
-      refine ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, rfl, hSync2, ?_, rfl⟩
-      dsimp only [st1, w1, w]
-      rw [hSync.cqHeadEq]
+      refine ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, rfl, hSync2, ?_, rfl, ?_⟩
+      · dsimp only [st1, w1, w]; rw [hSync.cqHeadEq]
+      · dsimp only [s2, st1, w2, w1, w]; rw [hSync.cqHeadEq]
   · have hAvail : w.cqHead < w.userCachedCqTail := by
       have hNe0 : st.cachedCqReady ≠ 0 := by intro hE; apply hZero; simp [hE]
       dsimp only [w] at hReadyEq ⊢
@@ -595,8 +598,9 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
       dsimp only
       rw [raExec_storeCqHead_eq s hNextHeadEq]
     rw [hRun]
-    refine ⟨.step (.refl w) hStep, hNoFault, rfl, rfl, hSync1, ?_, rfl⟩
-    rw [hSync.cqHeadEq]
+    refine ⟨.step (.refl w) hStep, hNoFault, rfl, rfl, hSync1, ?_, rfl, ?_⟩
+    · rw [hSync.cqHeadEq]
+    · dsimp only [s1, w1, w]; rw [hSync.cqHeadEq]
 
 /--
   **Executable `submitAndWait` Refinement Theorem (Strict Argument & `SQPOLL` Fence Checked):**
@@ -779,6 +783,45 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     rw [hRun]
     exact ⟨hReach2, hNoFault, hFenced1, hSubEq1, 0, st2, rfl, hSync2, hPubEq1⟩
 
+/-- Helper: `RingState.submitAndWait` in `RAExecM` never alters kernel-owned cursors or queues. -/
+theorem exec_submitAndWait_preserves_queues {sqG cqG : RingGeometry}
+    {st : RingState} {s : RAExecState sqG cqG} (minComplete : UInt32) (sqpoll : Bool)
+    (hSync : RingSync st s.world) :
+    let s' := ((st.submitAndWait (m := RAExecM sqG cqG) minComplete sqpoll).run s).2
+    s'.world.sqHead = s.world.sqHead ∧
+    s'.world.userSqTail = s.world.userSqTail ∧
+    s'.world.cqHead = s.world.cqHead ∧
+    s'.world.cqTail = s.world.cqTail ∧
+    s'.world.inKernel = s.world.inKernel ∧
+    s'.world.overflow = s.world.overflow ∧
+    s'.world.reaped = s.world.reaped := by
+  dsimp only
+  unfold RingState.submitAndWait
+  by_cases hP : st.pendingSubmit > 0
+  · have hPub := raExec_storeSqTail_eq s hSync.sqTailEq
+    cases sqpoll
+    · simp only [hP, ↓reduceIte, Bool.false_eq_true, bind, StateT.bind, StateT.run]
+      rw [hPub]
+      dsimp only [RingMem.loadSqFlagsAcquire, RingMem.loadSqHeadAcquire,
+                  RingMem.loadCqTailAcquire, RingMem.enter, bind, StateT.bind,
+                  pure, StateT.pure, modify, modifyGet, MonadStateOf.modifyGet,
+                  StateT.modifyGet, get, getThe, MonadStateOf.get, StateT.get]
+      simp only [decide_true, Bool.true_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · simp only [hP, ↓reduceIte, bind, StateT.bind, StateT.run]
+      rw [hPub]
+      dsimp only [RingMem.fullFence, RingMem.loadSqFlagsAcquire,
+                  RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
+                  bind, StateT.bind, pure, StateT.pure, modify, modifyGet,
+                  MonadStateOf.modifyGet, StateT.modifyGet, get, getThe, MonadStateOf.get, StateT.get]
+      split <;> split <;> (try split) <;> (try split) <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · simp only [hP, ↓reduceIte, bind, StateT.bind, StateT.run]
+    dsimp only [RingMem.loadSqFlagsAcquire, RingMem.loadSqHeadAcquire,
+                RingMem.loadCqTailAcquire, RingMem.enter, bind, StateT.bind,
+                pure, StateT.pure, modify, modifyGet, MonadStateOf.modifyGet,
+                StateT.modifyGet, get, getThe, MonadStateOf.get, StateT.get]
+    split <;> split <;> (try split) <;> (try split) <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /--
   **End-to-End Executable Soundness Corollary:**
   Starting from any reachable synchronized, unfaulted state `(st, s)`, executing
@@ -952,7 +995,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
       cases hRun
     | some p =>
       rcases p with ⟨cqe, ring'⟩
-      rcases hRef with ⟨hReach, hNF', hFen', hSubEq, hSync', hCqeEq, hHeadInc⟩
+      rcases hRef with ⟨hReach, hNF', hFen', hSubEq, hSync', hCqeEq, hHeadInc, _⟩
       by_cases hMore : cqe.hasMore = true
       · simp only [hMore, ↓reduceIte] at hRun
         cases hPeek : eng.table.peek cqe.userData with
