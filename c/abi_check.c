@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 
@@ -28,6 +29,7 @@ _Static_assert(offsetof(struct io_uring_sqe, user_data)    == 32, "sqe.user_data
 _Static_assert(offsetof(struct io_uring_sqe, buf_index)    == 40, "sqe.buf_index offset");
 _Static_assert(offsetof(struct io_uring_sqe, personality)  == 42, "sqe.personality offset");
 _Static_assert(offsetof(struct io_uring_sqe, splice_fd_in) == 44, "sqe.splice_fd_in offset");
+_Static_assert(offsetof(struct io_uring_sqe, file_index)   == 44, "sqe.file_index offset");
 
 /* CQE field offsets */
 _Static_assert(offsetof(struct io_uring_cqe, user_data) == 0,  "cqe.user_data offset");
@@ -36,6 +38,7 @@ _Static_assert(offsetof(struct io_uring_cqe, flags)     == 12, "cqe.flags offset
 
 /* Opcode numeric values matching Uring/ABI.lean */
 _Static_assert(IORING_OP_NOP          == 0,  "IORING_OP_NOP");
+_Static_assert(IORING_OP_FSYNC        == 3,  "IORING_OP_FSYNC");
 _Static_assert(IORING_OP_READ_FIXED   == 4,  "IORING_OP_READ_FIXED");
 _Static_assert(IORING_OP_WRITE_FIXED  == 5,  "IORING_OP_WRITE_FIXED");
 _Static_assert(IORING_OP_TIMEOUT      == 11, "IORING_OP_TIMEOUT");
@@ -44,10 +47,16 @@ _Static_assert(IORING_OP_ASYNC_CANCEL == 14, "IORING_OP_ASYNC_CANCEL");
 _Static_assert(IORING_OP_LINK_TIMEOUT == 15, "IORING_OP_LINK_TIMEOUT");
 _Static_assert(IORING_OP_OPENAT       == 18, "IORING_OP_OPENAT");
 _Static_assert(IORING_OP_CLOSE        == 19, "IORING_OP_CLOSE");
+_Static_assert(IORING_OP_STATX        == 21, "IORING_OP_STATX");
 _Static_assert(IORING_OP_READ         == 22, "IORING_OP_READ");
 _Static_assert(IORING_OP_WRITE        == 23, "IORING_OP_WRITE");
 _Static_assert(IORING_OP_SEND         == 26, "IORING_OP_SEND");
 _Static_assert(IORING_OP_RECV         == 27, "IORING_OP_RECV");
+_Static_assert(IORING_OP_SPLICE       == 30, "IORING_OP_SPLICE");
+_Static_assert(IORING_OP_RENAMEAT     == 35, "IORING_OP_RENAMEAT");
+_Static_assert(IORING_OP_UNLINKAT     == 36, "IORING_OP_UNLINKAT");
+_Static_assert(IORING_OP_MKDIRAT      == 37, "IORING_OP_MKDIRAT");
+_Static_assert(IORING_OP_SEND_ZC      == 47, "IORING_OP_SEND_ZC");
 
 /* SQE & CQE & setup flags matching Uring/ABI.lean */
 _Static_assert(IOSQE_FIXED_FILE        == 0x1,       "IOSQE_FIXED_FILE");
@@ -55,8 +64,15 @@ _Static_assert(IOSQE_IO_LINK           == 0x4,       "IOSQE_IO_LINK");
 _Static_assert(IOSQE_BUFFER_SELECT     == 0x20,      "IOSQE_BUFFER_SELECT");
 _Static_assert(IORING_CQE_F_BUFFER     == 0x1,       "IORING_CQE_F_BUFFER");
 _Static_assert(IORING_CQE_F_MORE       == 0x2,       "IORING_CQE_F_MORE");
+_Static_assert(IORING_CQE_F_NOTIF      == 0x8,       "IORING_CQE_F_NOTIF");
 _Static_assert(IORING_CQE_BUFFER_SHIFT == 16,        "IORING_CQE_BUFFER_SHIFT");
 _Static_assert(IORING_ACCEPT_MULTISHOT == 0x1,       "IORING_ACCEPT_MULTISHOT");
+_Static_assert(IORING_RECV_MULTISHOT   == 0x2,       "IORING_RECV_MULTISHOT");
+_Static_assert(IORING_FILE_INDEX_ALLOC == 0xFFFFFFFFU, "IORING_FILE_INDEX_ALLOC");
+_Static_assert(STATX_SIZE              == 0x200U,    "STATX_SIZE");
+_Static_assert(AT_REMOVEDIR            == 0x200,     "AT_REMOVEDIR");
+_Static_assert(sizeof(struct statx)    == 256,       "sizeof(struct statx)");
+_Static_assert(offsetof(struct statx, stx_size) == 40, "statx.stx_size offset");
 _Static_assert(IORING_SETUP_SQPOLL     == (1U << 1), "IORING_SETUP_SQPOLL");
 _Static_assert(IORING_SETUP_NO_SQARRAY == (1U << 16), "IORING_SETUP_NO_SQARRAY");
 _Static_assert(IORING_FEAT_SINGLE_MMAP == (1U << 0), "IORING_FEAT_SINGLE_MMAP");

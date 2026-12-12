@@ -756,6 +756,176 @@ def testM11StdAsyncAdapter : IO Unit := do
   finally
     ar.shutdown
 
+/-- M12.1: Multishot `IORING_RECV_MULTISHOT` + `BufferRing` streaming 16 messages from 1 SQE. -/
+def testM12MultishotRecv : IO Unit := do
+  let rounds : Nat := 16
+  let gotRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 64) (bufferSlots := 8) (bufferSize := 1024) do
+    Switch.run fun sw => do
+      let br ← BufferRing.create sw 8 512 9
+      let listener ← Listener.bindLoopback sw 0 16
+      sw.fork do
+        let s ← listener.accept sw
+        br.recvMultishot s fun chunk => do
+          gotRef.modify (· + chunk.size)
+          s.sendAll chunk
+        s.close
+      let cli ← Socket.connectLoopback sw listener.port
+      let mut sentTotal : Nat := 0
+      for i in [:rounds] do
+        let msg := s!"mrecv-msg-{i}|".toUTF8
+        sentTotal := sentTotal + msg.size
+        cli.sendAll msg
+        let reply ← cli.recv 512
+        if reply != msg then
+          throw (IO.userError s!"M12.1 round {i} echo mismatch")
+      cli.close
+      UringM.yield
+  let got ← gotRef.get
+  if got == 0 then
+    throw (IO.userError "M12.1 expected non-zero bytes received via multishot recv")
+  IO.println s!"[PASS] M12.1 Linux IORING_RECV_MULTISHOT + BufferRing ({rounds} msgs, {got} bytes from 1 SQE)"
+
+/-- M12.2: Direct descriptors (`IORING_FILE_INDEX_ALLOC` on `openatDirect` + `IOSQE_FIXED_FILE` + `closeDirect`). -/
+def testM12DirectDescriptors : IO Unit := do
+  let path := "/tmp/lean_uring_m12_direct.bin"
+  let msg := "Direct descriptor I/O bypassing the Linux fd table!".toUTF8
+  let ring ← LinuxRing.openRing 16
+  -- Register an empty sparse table of 4 direct descriptor slots and enable kernel auto-allocation
+  ring.registerFiles (Array.replicate 4 (-1 : Int32))
+  ring.registerFileAllocRange 0 4
+  let mut pool ← RegionPool.create 4 4096
+  let some (pSlot, pool1) := pool.alloc | throw (IO.userError "alloc pSlot")
+  let some (wSlot, pool2) := pool1.alloc | throw (IO.userError "alloc wSlot")
+  let some (rSlot, pool3) := pool2.alloc | throw (IO.userError "alloc rSlot")
+  pool := pool3
+  let _ ← expectOk "write path" (← pool.writeBytes pSlot (path.toUTF8.push 0))
+  let _ ← expectOk "write msg" (← pool.writeBytes wSlot msg)
+  let pAddr ← pool.slotAddr pSlot
+  let wAddr ← pool.slotAddr wSlot
+  let rAddr ← pool.slotAddr rSlot
+  let flags ← Posix.nativeOpenFlags
+    (Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc ||| Posix.OpenFlags.noCloexec)
+  let readBack ← LinuxM.exec ring do
+    let mut eng ← CoreEngine.init (α := String)
+    -- Open directly into the registered file table (no process fd allocated!)
+    let (_, eng1) ← expectOk "openatDirect"
+      (← eng.submitOp (.openatDirect atFdcwd pAddr flags 0o644 fileIndexAlloc) "openDirect")
+    let (openComps, eng2) ← drainUntil eng1 1
+    let directSlot := openComps[0]!.cqe.res
+    if directSlot < 0 then
+      throw (IO.userError s!"M12.2 openatDirect failed: res={directSlot}")
+    -- Write and read using IOSQE_FIXED_FILE on the kernel-allocated direct slot
+    let (_, eng3) ← expectOk "direct write"
+      (← eng2.submitOp (.write directSlot wAddr msg.size.toUInt32 0) "w" (some wSlot) SqeFlags.fixedFile)
+    let (wComps, eng4) ← drainUntil eng3 1
+    if wComps[0]!.cqe.res != Int32.ofInt msg.size then
+      throw (IO.userError s!"M12.2 direct write failed: res={wComps[0]!.cqe.res}")
+    let (_, eng5) ← expectOk "direct read"
+      (← eng4.submitOp (.read directSlot rAddr msg.size.toUInt32 0) "r" (some rSlot) SqeFlags.fixedFile)
+    let (rComps, eng6) ← drainUntil eng5 1
+    if rComps[0]!.cqe.res != Int32.ofInt msg.size then
+      throw (IO.userError s!"M12.2 direct read failed: res={rComps[0]!.cqe.res}")
+    -- Close the direct descriptor slot itself via closeDirect
+    let (_, eng7) ← expectOk "closeDirect"
+      (← eng6.submitOp (.closeDirect directSlot.toUInt32) "closeDirect")
+    let (cComps, _) ← drainUntil eng7 1
+    if cComps[0]!.cqe.res != 0 then
+      throw (IO.userError s!"M12.2 closeDirect failed: res={cComps[0]!.cqe.res}")
+    let bytes ← expectOk "read back" (← pool.readBytes rSlot msg.size.toUInt32)
+    return (directSlot, bytes)
+  if readBack.2 != msg then
+    throw (IO.userError "M12.2 direct descriptor read-back mismatch")
+  let pool4 ← expectOk "rel p" (pool.release pSlot)
+  let pool5 ← expectOk "rel w" (pool4.release wSlot)
+  let pool6 ← expectOk "rel r" (pool5.release rSlot)
+  pool6.destroy
+  ring.unregisterFiles
+  ring.close
+  IO.println s!"[PASS] M12.2 Linux direct descriptors IORING_FILE_INDEX_ALLOC (slot={readBack.1}, {msg.size} bytes)"
+
+/-- M12.3: Zero-copy `IORING_OP_SEND_ZC` with `IORING_CQE_F_NOTIF` pinned-slot drain. -/
+def testM12SendZeroCopy : IO Unit := do
+  let payload := ByteArray.mk (Array.replicate 8192 (0x5A : UInt8))
+  let echoed ← Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 16384) do
+    Switch.run fun sw => do
+      let listener ← Listener.bindLoopback sw 0 16
+      sw.fork do
+        let s ← listener.accept sw
+        let mut received : Nat := 0
+        while received < payload.size do
+          let chunk ← s.recv 4096
+          if chunk.isEmpty then break
+          received := received + chunk.size
+        s.sendAll (s!"{received}".toUTF8)
+        s.close
+      let cli ← Socket.connectLoopback sw listener.port
+      UringM.withSlot fun slot => do
+        let r ← UringM.getReactor
+        r.writeSlotBytes slot payload 0
+        cli.sendZeroCopySlotAll slot payload.size.toUInt32
+      let reply ← cli.recv 64
+      cli.close
+      return String.fromUTF8! reply
+  if echoed != s!"{payload.size}" then
+    throw (IO.userError s!"M12.3 SEND_ZC byte count mismatch: got {echoed}, expected {payload.size}")
+  IO.println s!"[PASS] M12.3 Linux IORING_OP_SEND_ZC + IORING_CQE_F_NOTIF ({payload.size} bytes verified)"
+
+/-- M12.4: Kernel-to-kernel zero-copy `IORING_OP_SPLICE` (pipe → file). -/
+def testM12Splice : IO Unit := do
+  let path := "/tmp/lean_uring_m12_splice.bin"
+  let msg := "Zero-copy kernel-to-kernel IORING_OP_SPLICE transfer!".toUTF8
+  let (rfd, wfd) ← Posix.pipe
+  let outFd ← Posix.openFile path (Posix.OpenFlags.rdwr ||| Posix.OpenFlags.creat ||| Posix.OpenFlags.trunc)
+  let readBack ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 4096) do
+    UringM.withSlot fun slot => do
+      let r ← UringM.getReactor
+      r.writeSlotBytes slot msg 0
+      let addr ← r.slotAddr slot
+      -- Write into pipe, splice directly from pipe into file at offset 0 (offIn = -1 for pipe!)
+      let _ ← UringM.submitChecked (.write wfd addr msg.size.toUInt32 0) (some slot)
+      let spliced ← UringM.submitChecked (.splice rfd (UInt64.ofInt (-1)) outFd 0 msg.size.toUInt32 0) none
+      if spliced != Int32.ofInt msg.size then
+        throw (IO.userError s!"M12.4 splice short transfer: {spliced}")
+      let _ ← UringM.submitChecked (.read outFd addr msg.size.toUInt32 0) (some slot)
+      let got ← r.readSlotBytes slot msg.size.toUInt32
+      let _ ← UringM.submitOp (.close rfd)
+      let _ ← UringM.submitOp (.close wfd)
+      let _ ← UringM.submitOp (.close outFd)
+      return got
+  if readBack != msg then
+    throw (IO.userError "M12.4 splice verification mismatch")
+  IO.println s!"[PASS] M12.4 Linux IORING_OP_SPLICE pipe → file ({msg.size} bytes zero-copy verified)"
+
+/-- M12.5: Post-POSIX async filesystem ops (`mkdirat`, `fsync`, `statx`, `renameat`, `unlinkat`, `rmdir`). -/
+def testM12FilesystemOps : IO Unit := do
+  let dir := "/tmp/lean_uring_m12_fsdir"
+  let f1 := s!"{dir}/a.txt"
+  let f2 := s!"{dir}/b.txt"
+  let msg := "Post-POSIX async statx + fsync + renameat + unlinkat!".toUTF8
+  -- Best-effort cleanup from any prior interrupted run
+  try IO.FS.removeFile f1 catch _ => pure ()
+  try IO.FS.removeFile f2 catch _ => pure ()
+  try IO.FS.removeDir dir catch _ => pure ()
+  let sz ← Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 4096) do
+    FS.mkdir dir
+    Switch.run fun sw => do
+      let f ← File.openWriteAsync sw f1
+      f.writeAt msg 0
+      f.fsync
+      f.close
+    let stxSize ← FS.statxSize f1
+    FS.rename f1 f2
+    let stxSize2 ← FS.statxSize f2
+    if stxSize != stxSize2 then
+      throw (IO.userError s!"M12.5 statx size changed across rename: {stxSize} vs {stxSize2}")
+    FS.unlink f2
+    FS.rmdir dir
+    return stxSize2
+  if sz != UInt64.ofNat msg.size then
+    throw (IO.userError s!"M12.5 statx size mismatch: got {sz}, expected {msg.size}")
+  IO.println s!"[PASS] M12.5 Linux async FS ops (mkdirat/fsync/statx={sz}B/renameat/unlinkat/rmdir)"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -809,5 +979,12 @@ def main : IO UInt32 := do
   -- M11 checks
   testM11StdAsyncAdapter
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 checks passed ==="
+  -- M12 checks
+  testM12MultishotRecv
+  testM12DirectDescriptors
+  testM12SendZeroCopy
+  testM12Splice
+  testM12FilesystemOps
+
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 checks passed ==="
   return 0

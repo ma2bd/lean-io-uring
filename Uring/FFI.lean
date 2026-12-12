@@ -81,7 +81,8 @@ opaque writeSqeRaw
   (len : UInt32)
   (opFlags : UInt32)
   (userData : UInt64)
-  (bufferIndex : UInt16) : BaseIO Unit
+  (bufferIndex : UInt16)
+  (fileIndex : UInt32) : BaseIO Unit
 
 @[extern "lean_uring_cqe_user_data"]
 opaque cqeUserData (ring : @& RawRing) (slotIdx : UInt32) : BaseIO UInt64
@@ -106,6 +107,9 @@ opaque registerFilesRaw (ring : @& RawRing) (fds : @& Array UInt32) : IO Unit
 
 @[extern "lean_uring_unregister_files"]
 opaque unregisterFiles (ring : @& RawRing) : IO Unit
+
+@[extern "lean_uring_register_file_alloc_range"]
+opaque registerFileAllocRange (ring : @& RawRing) (off len : UInt32) : IO Unit
 
 end RawRing
 
@@ -156,7 +160,8 @@ def wronly : UInt32 := 1
 def rdwr   : UInt32 := 2
 def creat  : UInt32 := 4
 def trunc  : UInt32 := 8
-def direct : UInt32 := 16
+def direct    : UInt32 := 16
+def noCloexec : UInt32 := 32  -- required for IORING_OP_OPENAT direct descriptors (no fd table entry)
 end OpenFlags
 
 @[extern "lean_uring_native_open_flags"]
@@ -265,6 +270,10 @@ def registerFiles (r : LinuxRing) (fds : Array Int32) : IO Unit :=
 def unregisterFiles (r : LinuxRing) : IO Unit :=
   RawRing.unregisterFiles r.raw
 
+/-- Configure the kernel auto-allocation range `[off, off + len)` for `IORING_FILE_INDEX_ALLOC`. -/
+def registerFileAllocRange (r : LinuxRing) (off len : UInt32) : IO Unit :=
+  RawRing.registerFileAllocRange r.raw off len
+
 def close (r : LinuxRing) : BaseIO Unit :=
   RawRing.close r.raw
 
@@ -286,7 +295,7 @@ instance : RingMem LinuxM where
   writeSqe slotIdx sqe := do
     RawRing.writeSqeRaw (← read).raw slotIdx
       sqe.opcode sqe.flags sqe.ioprio sqe.fd.toUInt32
-      sqe.off sqe.addr sqe.len sqe.opFlags sqe.userData sqe.bufferIndex
+      sqe.off sqe.addr sqe.len sqe.opFlags sqe.userData sqe.bufferIndex sqe.fileIndex
   readCqe slotIdx := do
     let raw := (← read).raw
     let ud ← RawRing.cqeUserData raw slotIdx

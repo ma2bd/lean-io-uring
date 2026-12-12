@@ -86,6 +86,8 @@ end RingGeometry
 inductive Opcode where
   /-- `IORING_OP_NOP` (0): no-op for ring wakeup and testing. -/
   | nop
+  /-- `IORING_OP_FSYNC` (3): asynchronous file data/metadata sync. -/
+  | fsync
   /-- `IORING_OP_READ_FIXED` (4): zero-copy read into a registered buffer slot. -/
   | readFixed
   /-- `IORING_OP_WRITE_FIXED` (5): zero-copy write from a registered buffer slot. -/
@@ -100,20 +102,33 @@ inductive Opcode where
   | linkTimeout
   /-- `IORING_OP_OPENAT` (18): asynchronous path open relative to `dirfd` (`AT_FDCWD`). -/
   | openat
-  /-- `IORING_OP_CLOSE` (19): asynchronous file descriptor close. -/
+  /-- `IORING_OP_CLOSE` (19): asynchronous file descriptor close (regular or direct). -/
   | close
+  /-- `IORING_OP_STATX` (21): asynchronous extended file metadata query. -/
+  | statx
   /-- `IORING_OP_READ` (22): vectored-free positional read into a raw address. -/
   | read
   /-- `IORING_OP_WRITE` (23): positional write from a raw address. -/
   | write
   /-- `IORING_OP_SEND` (26): socket send. -/
   | send
-  /-- `IORING_OP_RECV` (27): socket receive (supports `IOSQE_BUFFER_SELECT`). -/
+  /-- `IORING_OP_RECV` (27): socket receive (supports `IOSQE_BUFFER_SELECT` and multishot). -/
   | recv
+  /-- `IORING_OP_SPLICE` (30): kernel-to-kernel zero-copy pipe/file/socket data transfer. -/
+  | splice
+  /-- `IORING_OP_RENAMEAT` (35): asynchronous path rename. -/
+  | renameat
+  /-- `IORING_OP_UNLINKAT` (36): asynchronous file/directory unlink. -/
+  | unlinkat
+  /-- `IORING_OP_MKDIRAT` (37): asynchronous directory creation. -/
+  | mkdirat
+  /-- `IORING_OP_SEND_ZC` (47): zero-copy socket send with kernel DMA completion notification. -/
+  | sendZc
   deriving Repr, DecidableEq
 
 def Opcode.toUInt8 : Opcode → UInt8
   | .nop         => 0
+  | .fsync       => 3
   | .readFixed   => 4
   | .writeFixed  => 5
   | .timeout     => 11
@@ -122,10 +137,16 @@ def Opcode.toUInt8 : Opcode → UInt8
   | .linkTimeout => 15
   | .openat      => 18
   | .close       => 19
+  | .statx       => 21
   | .read        => 22
   | .write       => 23
   | .send        => 26
   | .recv        => 27
+  | .splice      => 30
+  | .renameat    => 35
+  | .unlinkat    => 36
+  | .mkdirat     => 37
+  | .sendZc      => 47
 
 /- SQE `flags` bits (`IOSQE_*`, checked by `c/abi_check.c`). -/
 namespace SqeFlags
@@ -139,6 +160,7 @@ end SqeFlags
 namespace CqeFlags
 def buffer      : UInt32 := 0x01  -- IORING_CQE_F_BUFFER
 def more        : UInt32 := 0x02  -- IORING_CQE_F_MORE
+def notif       : UInt32 := 0x08  -- IORING_CQE_F_NOTIF (SEND_ZC buffer release notification)
 def bufferShift : UInt32 := 16    -- IORING_CQE_BUFFER_SHIFT
 end CqeFlags
 
@@ -153,6 +175,12 @@ namespace AcceptFlags
 def none      : UInt32 := 0
 def multishot : UInt32 := 1 -- IORING_ACCEPT_MULTISHOT
 end AcceptFlags
+
+/- Flags for `IORING_OP_RECV` (`ioprio`). -/
+namespace RecvFlags
+def none      : UInt16 := 0
+def multishot : UInt16 := 2 -- IORING_RECV_MULTISHOT
+end RecvFlags
 
 /- Flags for `io_uring_enter`. -/
 namespace EnterFlags
@@ -182,8 +210,17 @@ def enobufs   : UInt32 := 105  -- ENOBUFS (provided buffer ring temporarily empt
 def ecanceled : UInt32 := 125  -- ECANCELED
 end Errno
 
-/-- Linux `AT_FDCWD` sentinel (`-100`) for `IORING_OP_OPENAT`. -/
+/-- Linux `AT_FDCWD` sentinel (`-100`) for `IORING_OP_OPENAT`, `STATX`, `UNLINKAT`, `MKDIRAT`, `RENAMEAT`. -/
 def atFdcwd : Int32 := -100
+
+/-- Linux `IORING_FILE_INDEX_ALLOC` (`0xFFFFFFFF`): kernel auto-allocates a direct descriptor slot. -/
+def fileIndexAlloc : UInt32 := 0xFFFFFFFF
+
+/-- Linux `STATX_SIZE` mask (`0x200`) requesting `stx_size` in `struct statx`. -/
+def statxSizeMask : UInt32 := 0x200
+
+/-- Linux `AT_REMOVEDIR` flag (`0x200`) for removing a directory via `IORING_OP_UNLINKAT`. -/
+def atRemoveDir : UInt32 := 0x200
 
 /- Generational `user_data` packing: `(generation <<< 32) ||| slotIndex` prevents ABA collisions. -/
 namespace UserData
@@ -220,6 +257,8 @@ structure RawSqe where
   userData : UInt64 := 0
   /-- Registered fixed-buffer index (`IORING_REGISTER_BUFFERS`) or provided buffer group ID (`bgid`). -/
   bufferIndex : UInt16 := 0
+  /-- Direct file table index (`file_index`, offset by +1, or `IORING_FILE_INDEX_ALLOC`) or `splice_fd_in`. -/
+  fileIndex   : UInt32 := 0
   deriving Repr, DecidableEq, Inhabited
 
 namespace RawSqe
@@ -247,9 +286,13 @@ def errno? (cqe : RawCqe) : Option UInt32 :=
   else
     none
 
-/-- True when `IORING_CQE_F_MORE` is set (multishot operation will produce further CQEs). -/
+/-- True when `IORING_CQE_F_MORE` is set (multishot operation or `SEND_ZC` will produce further CQEs). -/
 def hasMore (cqe : RawCqe) : Bool :=
   (cqe.flags &&& CqeFlags.more) != 0
+
+/-- True when `IORING_CQE_F_NOTIF` is set (`IORING_OP_SEND_ZC` buffer release notification). -/
+def isNotif (cqe : RawCqe) : Bool :=
+  (cqe.flags &&& CqeFlags.notif) != 0
 
 /-- Extract the kernel-selected buffer ID when `IORING_CQE_F_BUFFER` is set. -/
 def bufferId? (cqe : RawCqe) : Option UInt16 :=

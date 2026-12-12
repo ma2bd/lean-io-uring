@@ -51,6 +51,8 @@ timeout (`timeout`, `linkTimeout`), and multishot / provided-buffer operations (
 
 {docstring RawCqe.hasMore}
 
+{docstring RawCqe.isNotif}
+
 {docstring RawCqe.bufferId?}
 
 # Generational `user_data` tokens

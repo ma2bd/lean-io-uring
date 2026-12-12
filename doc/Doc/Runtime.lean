@@ -87,7 +87,11 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 
 {docstring File.writeFixedAt}
 
+{docstring File.fsync}
+
 {docstring Socket}
+
+{docstring Socket.sendZeroCopySlotRangeAll}
 
 {docstring Listener}
 
@@ -98,6 +102,20 @@ themselves to a `Switch` upon creation and close asynchronously via `IORING_OP_C
 {docstring BufferRing.create}
 
 {docstring BufferRing.recvFrom}
+
+{docstring BufferRing.recvMultishot}
+
+{docstring BufferRing.recvMultishotCount}
+
+{docstring FS.statxSize}
+
+{docstring FS.mkdir}
+
+{docstring FS.rename}
+
+{docstring FS.unlink}
+
+{docstring FS.rmdir}
 
 {docstring Flow.Source}
 

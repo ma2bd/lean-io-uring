@@ -85,6 +85,11 @@ def close (f : File) : UringM Unit := do
     let _ ← f.sw.submitChecked (.close f.fd)
     pure ()
 
+/-- Asynchronously flush file data and metadata to disk via `IORING_OP_FSYNC`. -/
+def fsync (f : File) (flags : UInt32 := 0) : UringM Unit := do
+  let _ ← f.sw.submitChecked (.fsync f.fd flags)
+  pure ()
+
 /-- Zero-copy fixed-buffer positional read (`IORING_OP_READ_FIXED`) into a registered `SlotId`. -/
 def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
   let r ← UringM.getReactor
@@ -192,6 +197,28 @@ def sendSlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM
 /-- Zero-copy `IORING_OP_SEND` of `[0, len)` from a pinned `SlotId`, handling short writes. -/
 def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit :=
   s.sendSlotRangeAll slot 0 len
+
+/--
+  Kernel zero-copy `IORING_OP_SEND_ZC` of `[offset, offset + len)` from a pinned `SlotId`.
+  The pinned slot remains kernel-owned until the kernel delivers the `IORING_CQE_F_NOTIF`
+  notification CQE confirming DMA completion.
+-/
+def sendZeroCopySlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM Unit := do
+  let r ← UringM.getReactor
+  let baseAddr ← r.slotAddr slot
+  let mut sent : UInt32 := 0
+  while sent < len do
+    let rem := len - sent
+    let res ← s.sw.submitChecked
+      (.sendZc s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem) (some slot)
+    let n := res.toNatClampNeg.toUInt32
+    if n == 0 then
+      throw (IO.userError "Socket.sendZeroCopySlotRangeAll: peer closed connection mid-write")
+    sent := sent + n
+
+/-- Kernel zero-copy `IORING_OP_SEND_ZC` of `[0, len)` from a pinned `SlotId`. -/
+def sendZeroCopySlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit :=
+  s.sendZeroCopySlotRangeAll slot 0 len
 
 /-- High-level `recv` returning a `ByteArray` (empty `ByteArray` on EOF). -/
 def recv (s : Socket) (maxLen : UInt32 := 4096) : UringM ByteArray :=
@@ -335,7 +362,136 @@ def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
     RawBufferRing.recycle br.raw bid
     return bs
 
+/--
+  Arm a single multishot `IORING_OP_RECV` (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`)
+  streaming incoming chunks from `sock` via provided buffer ring `br` with zero per-request
+  SQE submission. Recycles each kernel-selected buffer ID immediately and invokes `onChunk`
+  for every non-empty packet. Completes cleanly on peer EOF (`res == 0`) or error.
+-/
+def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → UringM Unit) :
+    UringM Unit := ⟨fun r k => do
+  let finishedRef ← IO.mkRef false
+  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+    let first ← finishedRef.modifyGet fun d => (!d, true)
+    if first then k res
+  let onEvent : RawCqe → IO Unit := fun cqe => do
+    if cqe.isOk then
+      let n := cqe.res.toNatClampNeg
+      if n == 0 then
+        if let some bid := cqe.bufferId? then
+          RawBufferRing.recycle br.raw bid
+        if !cqe.hasMore then completeOnce (.ok ())
+      else
+        match cqe.bufferId? with
+        | some bid =>
+          let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
+          RawBufferRing.recycle br.raw bid
+          (onChunk bs).runCont r fun _ => pure ()
+          if !cqe.hasMore then completeOnce (.ok ())
+        | none =>
+          if !cqe.hasMore then
+            completeOnce (.error (IO.userError "BufferRing.recvMultishot: missing IORING_CQE_F_BUFFER"))
+    else
+      if let some bid := cqe.bufferId? then
+        RawBufferRing.recycle br.raw bid
+      if !cqe.hasMore then
+        completeOnce (.ok ())
+  try
+    let _ ← r.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
+  catch e =>
+    completeOnce (.error e)⟩
+
+/--
+  Zero-copy multishot `IORING_OP_RECV` variant: recycles each kernel-selected buffer ID
+  immediately and invokes `onBytes n` with the received byte count without copying the
+  payload into Lean's heap. Ideal for high-throughput keep-alive servers.
+-/
+def recvMultishotCount (br : BufferRing) (sock : Socket) (onBytes : Nat → UringM Unit) :
+    UringM Unit := ⟨fun r k => do
+  let finishedRef ← IO.mkRef false
+  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+    let first ← finishedRef.modifyGet fun d => (!d, true)
+    if first then k res
+  let onEvent : RawCqe → IO Unit := fun cqe => do
+    if let some bid := cqe.bufferId? then
+      RawBufferRing.recycle br.raw bid
+    if cqe.isOk then
+      let n := cqe.res.toNatClampNeg
+      if n > 0 then
+        (onBytes n).runCont r fun _ => pure ()
+      if !cqe.hasMore then completeOnce (.ok ())
+    else
+      if !cqe.hasMore then completeOnce (.ok ())
+  try
+    let _ ← r.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
+  catch e =>
+    completeOnce (.error e)⟩
+
 end BufferRing
+
+/-! ### Post-POSIX Asynchronous Filesystem Operations (`FS`) -/
+
+namespace FS
+
+private def decodeUInt64LE (bs : ByteArray) (off : Nat) : UInt64 :=
+  let b (i : Nat) : UInt64 := (bs.get! (off + i)).toUInt64
+  b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
+  (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
+
+/-- Query a file's byte size asynchronously via `IORING_OP_STATX` (zero POSIX `stat` syscalls). -/
+def statxSize (path : String) : UringM UInt64 :=
+  UringM.withSlot fun pathSlot =>
+    UringM.withSlot fun statSlot => do
+      let r ← UringM.getReactor
+      let pathBytes := path.toUTF8.push 0
+      r.writeSlotBytes pathSlot pathBytes
+      let pathAddr ← r.slotAddr pathSlot
+      let statAddr ← r.slotAddr statSlot
+      let _ ← UringM.submitChecked (.statx atFdcwd pathAddr statAddr statxSizeMask 0) (some statSlot)
+      -- `struct statx.stx_size` is at byte offset 40 (verified by `c/abi_check.c`)
+      let statBytes ← r.readSlotBytes statSlot 256
+      return decodeUInt64LE statBytes 40
+
+/-- Create a directory asynchronously via `IORING_OP_MKDIRAT`. -/
+def mkdir (path : String) (mode : UInt32 := 0o755) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes slot (path.toUTF8.push 0)
+    let addr ← r.slotAddr slot
+    let _ ← UringM.submitChecked (.mkdirat atFdcwd addr mode) (some slot)
+    pure ()
+
+/-- Remove a file asynchronously via `IORING_OP_UNLINKAT`. -/
+def unlink (path : String) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes slot (path.toUTF8.push 0)
+    let addr ← r.slotAddr slot
+    let _ ← UringM.submitChecked (.unlinkat atFdcwd addr 0) (some slot)
+    pure ()
+
+/-- Remove an empty directory asynchronously via `IORING_OP_UNLINKAT` (`AT_REMOVEDIR`). -/
+def rmdir (path : String) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes slot (path.toUTF8.push 0)
+    let addr ← r.slotAddr slot
+    let _ ← UringM.submitChecked (.unlinkat atFdcwd addr atRemoveDir) (some slot)
+    pure ()
+
+/-- Rename a file or directory asynchronously via `IORING_OP_RENAMEAT`. -/
+def rename (oldPath newPath : String) : UringM Unit :=
+  UringM.withSlot fun oldSlot =>
+    UringM.withSlot fun newSlot => do
+      let r ← UringM.getReactor
+      r.writeSlotBytes oldSlot (oldPath.toUTF8.push 0)
+      r.writeSlotBytes newSlot (newPath.toUTF8.push 0)
+      let oldAddr ← r.slotAddr oldSlot
+      let newAddr ← r.slotAddr newSlot
+      let _ ← UringM.submitChecked (.renameat atFdcwd oldAddr atFdcwd newAddr 0) (some oldSlot)
+      pure ()
+
+end FS
 
 /-! ### Eio-Inspired Streaming Abstractions (`Flow.Source`, `Flow.Sink`, `Flow.copy`) -/
 

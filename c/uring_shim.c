@@ -306,21 +306,23 @@ LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     uint32_t len,
     uint32_t op_flags,
     uint64_t user_data,
-    uint16_t buf_index
+    uint16_t buf_index,
+    uint32_t file_index
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
     struct io_uring_sqe *sqe = &r->sqes[slot_idx & r->sq_mask];
     memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode    = opcode;
-    sqe->flags     = flags;
-    sqe->ioprio    = ioprio;
-    sqe->fd        = (int32_t)fd_bits;
-    sqe->off       = off;
-    sqe->addr      = addr;
-    sqe->len       = len;
-    sqe->rw_flags  = op_flags;
-    sqe->user_data = user_data;
-    sqe->buf_index = buf_index;
+    sqe->opcode     = opcode;
+    sqe->flags      = flags;
+    sqe->ioprio     = ioprio;
+    sqe->fd         = (int32_t)fd_bits;
+    sqe->off        = off;
+    sqe->addr       = addr;
+    sqe->len        = len;
+    sqe->rw_flags   = op_flags;
+    sqe->user_data  = user_data;
+    sqe->buf_index  = buf_index;
+    sqe->file_index = file_index;
     return lean_box(0);
 }
 
@@ -557,6 +559,28 @@ LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg ring_obj) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* Configure kernel auto-allocation range for `IORING_FILE_INDEX_ALLOC` direct descriptors. */
+LEAN_EXPORT lean_obj_res lean_uring_register_file_alloc_range(
+    b_lean_obj_arg ring_obj,
+    uint32_t off,
+    uint32_t len
+) {
+    raw_ring_t *r = unbox_ring(ring_obj);
+    if (r->closed) {
+        return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
+    }
+    struct io_uring_file_index_range range;
+    memset(&range, 0, sizeof(range));
+    range.off = off;
+    range.len = len;
+    int ret = sys_io_uring_register(r->ring_fd, IORING_REGISTER_FILE_ALLOC_RANGE, &range, 0);
+    if (ret < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
 /* =========================================================================
  * 2b. RawBufRing external class (IORING_REGISTER_PBUF_RING provided buffers)
  * ========================================================================= */
@@ -737,7 +761,7 @@ LEAN_EXPORT lean_obj_res lean_uring_buf_ring_destroy(
 
 /* Translate portable OpenFlags bitmask into native Linux O_* flags for IORING_OP_OPENAT. */
 LEAN_EXPORT uint32_t lean_uring_native_open_flags(uint32_t portable_flags) {
-    int flags = O_CLOEXEC;
+    int flags = (portable_flags & (1U << 5)) ? 0 : O_CLOEXEC;
     uint32_t acc = portable_flags & 3U;
     if (acc == 0) flags |= O_RDONLY;
     else if (acc == 1) flags |= O_WRONLY;

@@ -54,26 +54,47 @@ private def handleClient (conn : Socket) (echoMode : Bool) (reqCounter : IO.Ref 
         alive := false
   conn.close
 
+private def handleClientMultishotRecv (conn : Socket) (br : BufferRing) (reqCounter : IO.Ref Nat) :
+    UringM Unit := do
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes slot staticResponse 0
+    try
+      br.recvMultishotCount conn fun _ => do
+        reqCounter.modify (· + 1)
+        conn.sendSlotRangeAll slot 0 staticResponse.size.toUInt32
+    catch _ =>
+      pure ()
+  conn.close
+
 private def runWorker (workerId port entries slots maxConns : Nat)
-    (echoMode multishot sqpoll : Bool) : IO Nat := do
+    (echoMode multishot multishotRecv sqpoll : Bool) : IO Nat := do
   let reqCounter ← IO.mkRef (0 : Nat)
   let setupFlags := if sqpoll then SetupFlags.sqpoll else SetupFlags.none
   Reactor.run (entries := UInt32.ofNat entries) (bufferSlots := UInt32.ofNat slots)
       (bufferSize := 4096) (setupFlags := setupFlags) do
     Switch.run fun sw => do
+      let br? : Option BufferRing ←
+        if multishotRecv then
+          some <$> BufferRing.create sw 256 2048 0
+        else
+          pure none
       let listener ← Listener.bindLoopback sw (UInt16.ofNat port) 512
       if workerId == 0 then
-        IO.println s!"http_echo listening on 127.0.0.1:{listener.port} (entries={entries}, slots={slots}, multishot={multishot}, sqpoll={sqpoll}, echo={echoMode})"
+        IO.println s!"http_echo listening on 127.0.0.1:{listener.port} (entries={entries}, slots={slots}, multishot={multishot}, multishot_recv={multishotRecv}, sqpoll={sqpoll}, echo={echoMode})"
         (← IO.getStdout).flush
+      let onConn (conn : Socket) : UringM Unit :=
+        match br? with
+        | some br => handleClientMultishotRecv conn br reqCounter
+        | none    => handleClient conn echoMode reqCounter
       if multishot then
-        listener.acceptMultishot sw maxConns fun conn =>
-          handleClient conn echoMode reqCounter
+        listener.acceptMultishot sw maxConns onConn
       else
         let mut accepted : Nat := 0
         while maxConns == 0 || accepted < maxConns do
           let conn ← listener.accept sw
           accepted := accepted + 1
-          sw.fork (handleClient conn echoMode reqCounter)
+          sw.fork (onConn conn)
   reqCounter.get
 
 private def parseNatArg (flag val : String) : IO Nat :=
@@ -89,6 +110,7 @@ def main (args : List String) : IO UInt32 := do
   let mut maxConns : Nat := 0
   let mut echoMode : Bool := false
   let mut multishot : Bool := false
+  let mut multishotRecv : Bool := false
   let mut sqpoll : Bool := false
 
   for arg in args do
@@ -106,22 +128,24 @@ def main (args : List String) : IO UInt32 := do
       echoMode := true
     else if arg == "--multishot" then
       multishot := true
+    else if arg == "--multishot-recv" then
+      multishotRecv := true
     else if arg == "--sqpoll" then
       sqpoll := true
     else if arg == "--help" || arg == "-h" then
-      IO.println "Usage: http_echo [--port=8080] [--entries=256] [--slots=256] [--workers=1] [--multishot] [--sqpoll] [--max-conns=0] [--echo]"
+      IO.println "Usage: http_echo [--port=8080] [--entries=256] [--slots=256] [--workers=1] [--multishot] [--multishot-recv] [--sqpoll] [--max-conns=0] [--echo]"
       return 0
 
   let nWorkers := max 1 workers
   if nWorkers == 1 then
-    let totalReqs ← runWorker 0 port entries slots maxConns echoMode multishot sqpoll
+    let totalReqs ← runWorker 0 port entries slots maxConns echoMode multishot multishotRecv sqpoll
     IO.println s!"http_echo exited cleanly after serving {totalReqs} requests"
   else
     IO.println s!"http_echo spawning {nWorkers} independent SO_REUSEPORT SPSC reactors on port {port}"
     (← IO.getStdout).flush
     let mut tasks : Array (Task (Except IO.Error Nat)) := #[]
     for wid in [:nWorkers] do
-      let t ← IO.asTask (prio := .dedicated) (runWorker wid port entries slots maxConns echoMode multishot sqpoll)
+      let t ← IO.asTask (prio := .dedicated) (runWorker wid port entries slots maxConns echoMode multishot multishotRecv sqpoll)
       tasks := tasks.push t
     let mut totalReqs : Nat := 0
     for t in tasks do

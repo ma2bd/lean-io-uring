@@ -169,7 +169,13 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId
       { s with engine := engine, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufferSlot onToken onDone sqeFlags) }
     return
   -- Wrap completion callback to automatically reclaim pinned slot ownership
+  -- Respects `IORING_CQE_F_MORE` (e.g., `IORING_OP_SEND_ZC`): keeps the pinned slot
+  -- kernel-owned until the final CQE (`!cqe.hasMore`, e.g., `IORING_CQE_F_NOTIF`) arrives!
+  let firstCqeRef : IO.Ref (Option RawCqe) ← IO.mkRef none
   let cb : RawCqe → IO Unit := fun cqe => do
+    if cqe.hasMore then
+      firstCqeRef.set (some cqe)
+      return
     if let some slot := bufferSlot then
       let reclaimRes : Except String Unit ← r.state.modifyGet fun s =>
         match s.pool.reclaimFromKernel slot cqe.userData with
@@ -178,7 +184,10 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId
       match reclaimRes with
       | .error e => onDone (.error (IO.userError e)); return
       | .ok () => pure ()
-    onDone (.ok cqe)
+    match ← firstCqeRef.get with
+    | some orig =>
+      if cqe.isNotif then onDone (.ok orig) else onDone (.ok cqe)
+    | none => onDone (.ok cqe)
   match ← LinuxM.exec r.ring (engine.submitOp op cb bufferSlot sqeFlags) with
   | .error e =>
     r.state.modify fun s => { s with engine := engine }

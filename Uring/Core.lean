@@ -31,10 +31,32 @@ inductive CoreOp where
   | recv        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
   /-- `IORING_OP_RECV` with `IOSQE_BUFFER_SELECT` selecting a buffer from provided group `bufGroup`. -/
   | recvBufferRing (fd : Int32) (bufGroup : UInt16) (len : UInt32 := 0) (flags : UInt32 := 0)
+  /-- `IORING_OP_RECV` multishot (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`) streaming from `bufGroup`. -/
+  | recvMultishot (fd : Int32) (bufGroup : UInt16) (flags : UInt32 := 0)
   /-- `IORING_OP_SEND`: socket send from pinned memory address `addr`. -/
   | send        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  /-- `IORING_OP_SEND_ZC`: zero-copy socket send emitting an `IORING_CQE_F_NOTIF` buffer release CQE. -/
+  | sendZc      (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0) (zcFlags : UInt16 := 0)
+  /-- `IORING_OP_SPLICE`: kernel-to-kernel zero-copy transfer between `fdIn` and `fdOut`. -/
+  | splice      (fdIn : Int32) (offIn : UInt64) (fdOut : Int32) (offOut : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  /-- `IORING_OP_OPENAT` allocating directly into the registered fixed-file table (`IORING_FILE_INDEX_ALLOC`). -/
+  | openatDirect (dirfd : Int32) (pathAddr : UInt64) (nativeFlags : UInt32) (mode : UInt32 := 0o644) (fileIndex : UInt32 := fileIndexAlloc)
+  /-- `IORING_OP_ACCEPT` allocating directly into the registered fixed-file table (`IORING_FILE_INDEX_ALLOC`). -/
+  | acceptDirect (fd : Int32) (flags : UInt32 := 0) (fileIndex : UInt32 := fileIndexAlloc)
+  /-- `IORING_OP_CLOSE` closing a direct fixed-file descriptor slot (`file_index = directIndex + 1`). -/
+  | closeDirect (directIndex : UInt32)
   /-- `IORING_OP_CLOSE`: asynchronous file descriptor close. -/
   | close       (fd : Int32)
+  /-- `IORING_OP_FSYNC`: asynchronous file sync. -/
+  | fsync       (fd : Int32) (flags : UInt32 := 0)
+  /-- `IORING_OP_STATX`: asynchronous extended file metadata query into `statxBufAddr`. -/
+  | statx       (dirfd : Int32) (pathAddr : UInt64) (statxBufAddr : UInt64) (mask : UInt32 := statxSizeMask) (flags : UInt32 := 0)
+  /-- `IORING_OP_UNLINKAT`: asynchronous file or directory (`AT_REMOVEDIR`) removal. -/
+  | unlinkat    (dirfd : Int32) (pathAddr : UInt64) (flags : UInt32 := 0)
+  /-- `IORING_OP_MKDIRAT`: asynchronous directory creation. -/
+  | mkdirat     (dirfd : Int32) (pathAddr : UInt64) (mode : UInt32 := 0o755)
+  /-- `IORING_OP_RENAMEAT`: asynchronous path rename from `oldPathAddr` to `newPathAddr`. -/
+  | renameat    (oldDirfd : Int32) (oldPathAddr : UInt64) (newDirfd : Int32) (newPathAddr : UInt64) (flags : UInt32 := 0)
   /-- `IORING_OP_ASYNC_CANCEL`: asynchronous cancellation targeting in-flight `targetToken`. -/
   | asyncCancel (targetToken : UInt64) (flags : UInt32 := 0)
   /-- `IORING_OP_TIMEOUT`: timer expiring after the relative `struct __kernel_timespec` at `tsAddr`. -/
@@ -72,11 +94,48 @@ def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) (sqeFlags : UInt8 := SqeFl
   | .recvBufferRing fd bufGroup len flags =>
     { opcode := Opcode.recv.toUInt8, flags := sqeFlags ||| SqeFlags.bufferSelect, fd := fd,
       addr := 0, len := len, opFlags := flags, bufferIndex := bufGroup, userData := userData }
+  | .recvMultishot fd bufGroup flags =>
+    { opcode := Opcode.recv.toUInt8, flags := sqeFlags ||| SqeFlags.bufferSelect,
+      ioprio := RecvFlags.multishot, fd := fd, addr := 0, len := 0, opFlags := flags,
+      bufferIndex := bufGroup, userData := userData }
   | .send fd addr len flags =>
     { opcode := Opcode.send.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       opFlags := flags, userData := userData }
+  | .sendZc fd addr len flags zcFlags =>
+    { opcode := Opcode.sendZc.toUInt8, flags := sqeFlags, ioprio := zcFlags, fd := fd,
+      addr := addr, len := len, opFlags := flags, userData := userData }
+  | .splice fdIn offIn fdOut offOut len flags =>
+    { opcode := Opcode.splice.toUInt8, flags := sqeFlags, fd := fdOut, off := offOut,
+      addr := offIn, len := len, opFlags := flags, userData := userData,
+      fileIndex := fdIn.toUInt32 }
+  | .openatDirect dirfd pathAddr nativeFlags mode fileIndex =>
+    let encodedIdx := if fileIndex == fileIndexAlloc then fileIndexAlloc else fileIndex + 1
+    { opcode := Opcode.openat.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,
+      len := mode, opFlags := nativeFlags, userData := userData, fileIndex := encodedIdx }
+  | .acceptDirect fd flags fileIndex =>
+    let encodedIdx := if fileIndex == fileIndexAlloc then fileIndexAlloc else fileIndex + 1
+    { opcode := Opcode.accept.toUInt8, flags := sqeFlags, fd := fd, addr := 0, off := 0,
+      opFlags := flags, userData := userData, fileIndex := encodedIdx }
+  | .closeDirect directIndex =>
+    { opcode := Opcode.close.toUInt8, flags := sqeFlags, fd := 0, userData := userData,
+      fileIndex := directIndex + 1 }
   | .close fd =>
     { opcode := Opcode.close.toUInt8, flags := sqeFlags, fd := fd, userData := userData }
+  | .fsync fd flags =>
+    { opcode := Opcode.fsync.toUInt8, flags := sqeFlags, fd := fd, opFlags := flags,
+      userData := userData }
+  | .statx dirfd pathAddr statxBufAddr mask flags =>
+    { opcode := Opcode.statx.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,
+      len := mask, off := statxBufAddr, opFlags := flags, userData := userData }
+  | .unlinkat dirfd pathAddr flags =>
+    { opcode := Opcode.unlinkat.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,
+      opFlags := flags, userData := userData }
+  | .mkdirat dirfd pathAddr mode =>
+    { opcode := Opcode.mkdirat.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,
+      len := mode, userData := userData }
+  | .renameat oldDirfd oldPathAddr newDirfd newPathAddr flags =>
+    { opcode := Opcode.renameat.toUInt8, flags := sqeFlags, fd := oldDirfd, addr := oldPathAddr,
+      len := newDirfd.toUInt32, off := newPathAddr, opFlags := flags, userData := userData }
   | .asyncCancel targetToken flags =>
     { opcode := Opcode.asyncCancel.toUInt8, flags := sqeFlags, fd := -1, addr := targetToken,
       opFlags := flags, userData := userData }

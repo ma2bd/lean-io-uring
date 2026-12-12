@@ -72,10 +72,11 @@ keep-alive server built on Lean 4.36's upstream `Std.Async.TCP` (`libuv`) stack
 
 * *32 connections (`wrk -t2 -c32`)*:
   - Lean `Std.Async.TCP` (`libuv`): `35,675 req/s`, median `870 µs`, p99 `1.50 ms`
-  - `lean-io-uring` (`--workers=1`): *`113,446 req/s`* (`3.18×` faster), median `268 µs`, *p99 `312 µs`* (`4.8×` lower tail latency)
+  - `lean-io-uring` (`--workers=1`): `113,446 req/s` (`3.18×` faster), median `268 µs`, p99 `312 µs`
+  - `lean-io-uring` (`--workers=1 --multishot --multishot-recv`): *`176,230 req/s`* (*`4.94×` faster than `libuv`*, `+55%` single-core jump), median *`170 µs`*, *p99 `260 µs`* (`5.8×` lower p99)
 * *128 connections (`wrk -t2 -c128`)*:
   - Lean `Std.Async.TCP` (`libuv`): `61,671 req/s`, median `2.05 ms`, p99 `2.75 ms`
   - `lean-io-uring` (`--workers=1`): *`112,187 req/s`* (`1.82×` faster), median `1.11 ms`, *p99 `1.35 ms`*
 * *128 connections multi-core (`wrk -t4 -c128`)*:
   - Lean `Std.Async.TCP` (`libuv`, single `uv_loop`): `57,562 req/s`, median `2.19 ms`, p99 `2.99 ms`
-  - `lean-io-uring` (`--workers=4 --multishot --slots=256`): *`486,207 req/s`* (*`8.45×` higher throughput*), median *`213 µs`*, *p99 `476 µs`* (*`6.3×` lower p99 latency*)
+  - `lean-io-uring` (`--workers=4 --multishot --multishot-recv`): *`494,570 req/s`* (*`8.59×` higher throughput*), median *`225 µs`*, *p99 `424 µs`* (*`7.1×` lower p99 latency*)
