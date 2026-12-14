@@ -531,6 +531,22 @@ LEAN_EXPORT lean_obj_res lean_uring_region_read_bytes(
     return lean_io_result_mk_ok(arr);
 }
 
+LEAN_EXPORT lean_obj_res lean_uring_region_zero_bytes(
+    b_lean_obj_arg reg_obj,
+    uint32_t slot_idx,
+    uint32_t offset,
+    uint32_t len
+) {
+    raw_region_t *reg = unbox_region(reg_obj);
+    if (reg->freed || slot_idx >= reg->slot_count ||
+        offset > reg->slot_size || (size_t)len > (size_t)reg->slot_size - (size_t)offset) {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, NULL));
+    }
+    uint8_t *dst = reg->base + (size_t)slot_idx * (size_t)reg->slot_size + (size_t)offset;
+    if (len > 0) memset(dst, 0, (size_t)len);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
 LEAN_EXPORT lean_obj_res lean_uring_register_buffers(
     b_lean_obj_arg ring_obj,
     b_lean_obj_arg reg_obj
@@ -867,6 +883,7 @@ LEAN_EXPORT uint32_t lean_uring_native_open_flags(uint32_t portable_flags) {
     if (portable_flags & (1U << 2)) flags |= O_CREAT;
     if (portable_flags & (1U << 3)) flags |= O_TRUNC;
     if (portable_flags & (1U << 4)) flags |= O_DIRECT;
+    if (portable_flags & (1U << 6)) flags |= O_DSYNC;
     return (uint32_t)flags;
 }
 
@@ -892,6 +909,7 @@ LEAN_EXPORT lean_obj_res lean_uring_open_file(
     if (portable_flags & (1U << 2)) flags |= O_CREAT;
     if (portable_flags & (1U << 3)) flags |= O_TRUNC;
     if (portable_flags & (1U << 4)) flags |= O_DIRECT;
+    if (portable_flags & (1U << 6)) flags |= O_DSYNC;
 
     int fd = open(path, flags, (mode_t)mode);
     if (fd < 0) {
@@ -912,6 +930,14 @@ LEAN_EXPORT lean_obj_res lean_uring_file_size(uint32_t fd_bits) {
 
 LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd_bits, uint64_t size) {
     if (ftruncate((int32_t)fd_bits, (off_t)size) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_fallocate(uint32_t fd_bits, uint64_t offset, uint64_t len) {
+    if (fallocate((int32_t)fd_bits, 0, (off_t)offset, (off_t)len) < 0) {
         int err = errno;
         return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
     }
@@ -1201,6 +1227,9 @@ LEAN_EXPORT lean_obj_res lean_uring_region_write_bytes(b_lean_obj_arg r, uint32_
 LEAN_EXPORT lean_obj_res lean_uring_region_read_bytes(b_lean_obj_arg r, uint32_t s, uint32_t o, uint32_t l) {
     (void)r; (void)s; (void)o; (void)l; return linux_only_err();
 }
+LEAN_EXPORT lean_obj_res lean_uring_region_zero_bytes(b_lean_obj_arg r, uint32_t s, uint32_t o, uint32_t l) {
+    (void)r; (void)s; (void)o; (void)l; return linux_only_err();
+}
 LEAN_EXPORT lean_obj_res lean_uring_register_buffers(b_lean_obj_arg r, b_lean_obj_arg reg) {
     (void)r; (void)reg; return linux_only_err();
 }
@@ -1224,6 +1253,7 @@ LEAN_EXPORT lean_obj_res lean_uring_buf_ring_destroy(b_lean_obj_arg r, b_lean_ob
 LEAN_EXPORT lean_obj_res lean_uring_open_file(b_lean_obj_arg p, uint32_t f, uint32_t m) { (void)p; (void)f; (void)m; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_file_size(uint32_t fd) { (void)fd; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd, uint64_t sz) { (void)fd; (void)sz; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_fallocate(uint32_t fd, uint64_t off, uint64_t len) { (void)fd; (void)off; (void)len; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_close_fd(uint32_t fd) { (void)fd; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_pipe(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_tcp_listen(uint16_t p, uint32_t b) { (void)p; (void)b; return linux_only_err(); }

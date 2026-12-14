@@ -205,18 +205,19 @@ def nextGen (g : UInt64) : UInt64 :=
 
 /-- Allocate a fresh 48-bit generational token and store `entry`. -/
 def insert (t : InFlightTable α) (entry : InFlightEntry α) : Option (UInt64 × InFlightTable α) :=
-  match t.freeList with
+  let ⟨slots, freeList, inFlight⟩ := t
+  match freeList with
   | [] => none
   | idx :: rest =>
-    if h : idx.toNat < t.slots.size then
-      let oldSlot := t.slots[idx.toNat]
+    if h : idx.toNat < slots.size then
+      let oldSlot := slots[idx.toNat]
       let g := oldSlot.generation &&& UserData.genMask
       let tok := UserData.pack g idx
       let newSlot : TableSlot α := { generation := g, entry := some entry }
       some (tok, {
-        slots    := t.slots.set idx.toNat newSlot
+        slots    := slots.set idx.toNat newSlot
         freeList := rest
-        inFlight := t.inFlight + 1
+        inFlight := inFlight + 1
       })
     else
       none
@@ -232,17 +233,19 @@ def lookup (t : InFlightTable α) (tok : UInt64) : Option (InFlightEntry α) :=
 
 /-- Mark an in-flight entry as `cancelling` (keeps it occupied until its original CQE arrives). -/
 def markCancelling (t : InFlightTable α) (tok : UInt64) : Except String (InFlightTable α) :=
+  let ⟨slots, freeList, inFlight⟩ := t
   let idx := (UserData.slotIndex tok).toNat
   let g := UserData.generation tok
-  if h : idx < t.slots.size then
-    let slot := t.slots[idx]
+  if h : idx < slots.size then
+    let slot := slots[idx]
     if slot.generation != g then
       .error s!"InFlightTable.markCancelling: stale generation for slot {idx}"
     else
       match slot.entry with
       | none => .error s!"InFlightTable.markCancelling: slot {idx} is empty"
       | some e =>
-        .ok { t with slots := t.slots.set idx { slot with entry := some { e with cancelling := true } } }
+        .ok { slots := slots.set idx { slot with entry := some { e with cancelling := true } },
+              freeList := freeList, inFlight := inFlight }
   else
     .error s!"InFlightTable.markCancelling: slot {idx} out of bounds"
 
@@ -267,10 +270,11 @@ def peek (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntry α
   Rejects any unknown, already-completed, or wrong-generation token.
 -/
 def complete (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntry α × InFlightTable α) :=
+  let ⟨slots, freeList, inFlight⟩ := t
   let idx := (UserData.slotIndex tok).toNat
   let g := UserData.generation tok
-  if h : idx < t.slots.size then
-    let slot := t.slots[idx]
+  if h : idx < slots.size then
+    let slot := slots[idx]
     if slot.generation != g then
       .error s!"InFlightTable.complete: generation mismatch at slot {idx} (got {g}, expected {slot.generation})"
     else
@@ -279,12 +283,12 @@ def complete (t : InFlightTable α) (tok : UInt64) : Except String (InFlightEntr
       | some e =>
         let cleared : TableSlot α := { generation := nextGen slot.generation, entry := none }
         .ok (e, {
-          slots    := t.slots.set idx cleared
-          freeList := UserData.slotIndex tok :: t.freeList
-          inFlight := t.inFlight - 1
+          slots    := slots.set idx cleared
+          freeList := UserData.slotIndex tok :: freeList
+          inFlight := inFlight - 1
         })
   else
-    .error s!"InFlightTable.complete: slot {idx} out of bounds (cap={t.slots.size})"
+    .error s!"InFlightTable.complete: slot {idx} out of bounds (cap={slots.size})"
 
 end InFlightTable
 
@@ -328,14 +332,15 @@ def submitOp {m : Type → Type} [Monad m] [RingMem m]
     (eng : CoreEngine α) (op : CoreOp) (payload : α)
     (bufferSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
     m (Except String (UInt64 × CoreEngine α)) := do
-  if eng.table.inFlight ≥ eng.ring.cqGeometry.cap then
+  let ⟨ring, table⟩ := eng
+  if table.inFlight ≥ ring.cqGeometry.cap then
     return .error "CQ admission bound reached; reap completions before submitting more ops"
   let entry : InFlightEntry α := { op := op, bufferSlot := bufferSlot, payload := payload }
-  match eng.table.insert entry with
+  match table.insert entry with
   | none => return .error "InFlightTable full"
   | some (tok, table') =>
     let sqe := op.toRawSqe tok sqeFlags
-    match ← eng.ring.tryPushSqe sqe with
+    match ← ring.tryPushSqe sqe with
     | none => return .error "SQ ring full; call flush before submitting more ops"
     | some ring' => return .ok (tok, { ring := ring', table := table' })
 
@@ -357,9 +362,10 @@ def submitCancel {m : Type → Type} [Monad m] [RingMem m]
 def flush {m : Type → Type} [Monad m] [RingMem m]
     (eng : CoreEngine α) (minComplete : UInt32 := 0) (sqpoll : Bool := false) :
     m (Except String (UInt32 × CoreEngine α)) := do
-  match ← eng.ring.submitAndWait minComplete sqpoll with
+  let ⟨ring, table⟩ := eng
+  match ← ring.submitAndWait minComplete sqpoll with
   | .error e => return .error e
-  | .ok (n, ring') => return .ok (n, { eng with ring := ring' })
+  | .ok (n, ring') => return .ok (n, { ring := ring', table := table })
 
 /--
   Try to reap a single CQE and match it against `InFlightTable`.
@@ -368,37 +374,59 @@ def flush {m : Type → Type} [Monad m] [RingMem m]
 -/
 def reapOne {m : Type → Type} [Monad m] [RingMem m]
     (eng : CoreEngine α) : m (Except String (Option (CompletedOp α × CoreEngine α))) := do
-  match ← eng.ring.tryPopCqe with
+  let ⟨ring, table⟩ := eng
+  match ← ring.tryPopCqe with
   | none => return .ok none
   | some (cqe, ring') =>
     if cqe.hasMore then
-      match eng.table.peek cqe.userData with
+      match table.peek cqe.userData with
       | .error e => return .error e
       | .ok entry =>
         return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
-                          { ring := ring', table := eng.table }))
+                          { ring := ring', table := table }))
     else
-      match eng.table.complete cqe.userData with
+      match table.complete cqe.userData with
       | .error e => return .error e
       | .ok (entry, table') =>
         return .ok (some ({ token := cqe.userData, cqe := cqe, entry := entry },
                           { ring := ring', table := table' }))
 
-/-- Drain all currently available CQEs in the CQ ring. -/
+/--
+  Linear-ownership variant of `reapOne`: always returns the updated `CoreEngine` (even when the
+  CQ is empty) so callers in tight loops (`reapAll`, `reapTickLoop`) never retain a second
+  reference to `eng.table.slots` (keeping Perceus `RC = 1` in-place mutation at zero copy cost).
+-/
+def reapOneLinear {m : Type → Type} [Monad m] [RingMem m]
+    (eng : CoreEngine α) : m (Except String (Option (CompletedOp α) × CoreEngine α)) := do
+  let ⟨ring, table⟩ := eng
+  match ← ring.tryPopCqe with
+  | none => return .ok (none, { ring := ring, table := table })
+  | some (cqe, ring') =>
+    if cqe.hasMore then
+      match table.peek cqe.userData with
+      | .error e => return .error e
+      | .ok entry =>
+        return .ok (some { token := cqe.userData, cqe := cqe, entry := entry },
+                    { ring := ring', table := table })
+    else
+      match table.complete cqe.userData with
+      | .error e => return .error e
+      | .ok (entry, table') =>
+        return .ok (some { token := cqe.userData, cqe := cqe, entry := entry },
+                    { ring := ring', table := table' })
+
+/-- Drain all currently available CQEs in the CQ ring (Perceus-linear tail recursion: zero `table.slots` copies). -/
 def reapAll {m : Type → Type} [Monad m] [RingMem m]
-    (eng : CoreEngine α) : m (Except String (List (CompletedOp α) × CoreEngine α)) := do
-  let mut cur := eng
-  let mut acc : List (CompletedOp α) := []
-  let mut fuel := eng.ring.cqGeometry.cap + 1
-  while fuel > 0 do
-    fuel := fuel - 1
-    match ← cur.reapOne with
-    | .error e => return .error e
-    | .ok none => return .ok (acc.reverse, cur)
-    | .ok (some (comp, cur')) =>
-      acc := comp :: acc
-      cur := cur'
-  return .ok (acc.reverse, cur)
+    (eng : CoreEngine α) : m (Except String (List (CompletedOp α) × CoreEngine α)) :=
+  let rec go : Nat → CoreEngine α → List (CompletedOp α) →
+      m (Except String (List (CompletedOp α) × CoreEngine α))
+    | 0, cur, acc => pure (.ok (acc.reverse, cur))
+    | fuel + 1, cur, acc => do
+      match ← cur.reapOneLinear with
+      | .error e => return .error e
+      | .ok (none, cur') => return .ok (acc.reverse, cur')
+      | .ok (some comp, cur') => go fuel cur' (comp :: acc)
+  go (eng.ring.cqGeometry.cap + 1) eng []
 
 end CoreEngine
 

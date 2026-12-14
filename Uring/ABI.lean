@@ -170,10 +170,12 @@ def notif       : UInt32 := 0x08  -- IORING_CQE_F_NOTIF (SEND_ZC buffer release 
 def bufferShift : UInt32 := 16    -- IORING_CQE_BUFFER_SHIFT
 end CqeFlags
 
-/- Flags for `io_uring_setup` (`IORING_SETUP_*`). -/
+/- Flags for `io_uring_setup` (`IORING_SETUP_*`, checked by `c/abi_check.c`). -/
 namespace SetupFlags
-def none   : UInt32 := 0
-def sqpoll : UInt32 := 2 -- IORING_SETUP_SQPOLL
+def none         : UInt32 := 0
+def sqpoll       : UInt32 := 2      -- IORING_SETUP_SQPOLL
+def singleIssuer : UInt32 := 0x1000 -- IORING_SETUP_SINGLE_ISSUER (Linux >= 6.0)
+def deferTaskrun : UInt32 := 0x2000 -- IORING_SETUP_DEFER_TASKRUN (Linux >= 6.1)
 end SetupFlags
 
 /- Flags for `IORING_OP_ACCEPT`. -/

@@ -135,6 +135,10 @@ opaque writeBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
 opaque readBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
     (len : UInt32) : IO ByteArray
 
+@[extern "lean_uring_region_zero_bytes"]
+opaque zeroBytes (region : @& RawRegion) (slotIdx : UInt32) (offset : UInt32)
+    (len : UInt32) : IO Unit
+
 end RawRegion
 
 namespace RawBufferRing
@@ -165,6 +169,7 @@ def creat  : UInt32 := 4
 def trunc  : UInt32 := 8
 def direct    : UInt32 := 16
 def noCloexec : UInt32 := 32  -- required for IORING_OP_OPENAT direct descriptors (no fd table entry)
+def dsync     : UInt32 := 64  -- O_DSYNC (per-write data durability barrier, avoids separate FSYNC io-wq punt)
 end OpenFlags
 
 @[extern "lean_uring_native_open_flags"]
@@ -185,6 +190,14 @@ def fileSize (fd : Int32) : IO UInt64 := fileSizeRaw fd.toUInt32
 private opaque ftruncateRaw (fdBits : UInt32) (size : UInt64) : IO Unit
 
 def ftruncate (fd : Int32) (size : UInt64) : IO Unit := ftruncateRaw fd.toUInt32 size
+
+@[extern "lean_uring_fallocate"]
+private opaque fallocateRaw (fdBits : UInt32) (offset : UInt64) (len : UInt64) : IO Unit
+
+/-- Pre-allocate file extents `[offset, offset + len)` via Linux `fallocate(2)` (`mode = 0`),
+    eliminating per-append filesystem extent allocation overhead for `O_DIRECT` WAL files. -/
+def fallocate (fd : Int32) (offset : UInt64) (len : UInt64) : IO Unit :=
+  fallocateRaw fd.toUInt32 offset len
 
 @[extern "lean_uring_close_fd"]
 private opaque closeFdRaw (fdBits : UInt32) : IO Unit
