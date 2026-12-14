@@ -13,6 +13,10 @@
  * and batching live in Lean 4 (Uring/RingMem.lean, Uring/Region.lean, Uring/Core.lean).
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <lean/lean.h>
 
 #include <errno.h>

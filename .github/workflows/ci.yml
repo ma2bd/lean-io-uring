@@ -51,6 +51,18 @@ jobs:
       - name: Run simulator and Linux io_uring test suite
         run: lake test
 
+      - name: Run full test suite under AddressSanitizer & UndefinedBehaviorSanitizer (C FFI shim)
+        run: |
+          LEAN_PREF="$(lean --print-prefix)"
+          cc -Wall -Wextra -Werror -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all \
+             -fno-omit-frame-pointer -I"$LEAN_PREF/include" -c c/uring_shim.c -o /tmp/uring_shim_asan.o
+          cc -fsanitize=address,undefined -fno-sanitize-recover=all \
+             /tmp/uring_shim_asan.o .lake/build/ir/Main.c.o.export .lake/build/ir/Uring.c.o.export \
+             .lake/build/ir/Uring/*.c.o.export \
+             -L"$LEAN_PREF/lib/lean" -Wl,-rpath,"$LEAN_PREF/lib/lean" \
+             -lleanshared -lInit_shared -lpthread -lm -ldl -o /tmp/uring_m0_test_asan
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/uring_m0_test_asan
+
       - name: Run proof-axiom and runtime TCB allowlist audit
         run: lake env lean Audit.lean
 

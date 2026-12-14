@@ -1223,6 +1223,161 @@ def testRegAsyncRingManagedBuffers : IO Unit := do
     try Posix.closeFd rfd catch _ => pure ()
     try Posix.closeFd wfd catch _ => pure ()
 
+/-- R11: Structured `UringError.isErrno` matching (`ENOENT` and `ECANCELED`). -/
+def testRegStructuredErrno : IO Unit := do
+  let (gotEnoent, gotEcanceled) ← Reactor.run (entries := 16) (bufferSlots := 2) (bufferSize := 512) do
+    let enoentOk ←
+      try
+        Switch.run fun sw => do
+          let _ ← File.openReadAsync sw "/tmp/definitely_missing_lean_uring_r11_xyz.bin"
+          pure false
+      catch e =>
+        pure (UringError.isErrno e Errno.enoent)
+    let ecanceledRef ← IO.mkRef false
+    let _ ←
+      try
+        Switch.run fun sw => do
+          sw.fork do
+            try
+              sw.sleepMs 60000
+            catch e =>
+              if UringError.isErrno e Errno.ecanceled then
+                ecanceledRef.set true
+          sw.sleepMs 15
+          throw (IO.userError "r11-trigger-cancel")
+        pure ()
+      catch _ => pure ()
+    return (enoentOk, ← ecanceledRef.get)
+  if !gotEnoent || !gotEcanceled then
+    throw (IO.userError s!"R11 structured errno check failed: enoent={gotEnoent}, ecanceled={gotEcanceled}")
+  IO.println "[PASS] R11 Structured UringError.isErrno matching (ENOENT & ECANCELED verified)"
+
+/-- R12: IPv4 + IPv6 `Listener.bind` & async `Socket.connect` (`IORING_OP_CONNECT`) + async `File.size`. -/
+def testRegIpv6ConnectAndAsyncSize : IO Unit := do
+  let path := "/tmp/lean_uring_r12_size.bin"
+  let payload := ByteArray.mk (Array.replicate 7777 0x33)
+  IO.FS.writeBinFile path payload
+  let (echoedV6, asyncSize) ← Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 1024) do
+    Switch.run fun sw => do
+      -- 1. IPv6 ::1 bind + async IORING_OP_CONNECT round-trip
+      let listener ← Listener.bind sw "::1" 0 16
+      sw.fork do
+        let srv ← listener.accept sw
+        let req ← srv.recv 256
+        srv.sendAll req
+        srv.close
+      let cli ← Socket.connect sw "::1" listener.port
+      let msg := "hello-ipv6-async-connect".toUTF8
+      cli.sendAll msg
+      let reply ← cli.recv 256
+      cli.close
+      -- 2. Async File.size via IORING_OP_STATX (AT_EMPTY_PATH)
+      let f ← File.openReadAsync sw path
+      let sz ← f.size
+      return (reply == msg, sz)
+  try IO.FS.removeFile path catch _ => pure ()
+  if !echoedV6 || asyncSize != 7777 then
+    throw (IO.userError s!"R12 failed: echoedV6={echoedV6}, asyncSize={asyncSize}")
+  IO.println s!"[PASS] R12 IPv6 (::1) IORING_OP_CONNECT + async File.size ({asyncSize}B via AT_EMPTY_PATH)"
+
+/-- R13: `BufferRing.recvMultishot` bounded TCP backpressure (`maxQueued := 2`) pause & re-arm. -/
+def testRegMultishotBackpressure : IO Unit := do
+  let chunks : Nat := 20
+  let chunkMsg := "backpressure-pkt-0123456789|".toUTF8
+  let expectedBytes := chunks * chunkMsg.size
+  let receivedRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 64) (bufferSlots := 8) (bufferSize := 1024) do
+    Switch.run fun sw => do
+      let br ← BufferRing.create sw 8 256 13
+      let listener ← Listener.bind sw "127.0.0.1" 0 16
+      sw.fork do
+        let srv ← listener.accept sw
+        -- Deliberately slow consumer + tiny `maxQueued := 2` forces cancel/pause & re-arm
+        br.recvMultishot srv (maxQueued := 2) fun bs => do
+          receivedRef.modify (· + bs.size)
+          sw.sleepMs 2
+        srv.close
+      let cli ← Socket.connect sw "127.0.0.1" listener.port
+      for _ in [:chunks] do
+        cli.sendAll chunkMsg
+      cli.close
+  let got ← receivedRef.get
+  if got != expectedBytes then
+    throw (IO.userError s!"R13 backpressure byte mismatch: got {got}, expected {expectedBytes}")
+  IO.println s!"[PASS] R13 Bounded multishot recv TCP backpressure (maxQueued=2, {got}B lossless)"
+
+/-- R14: Runtime SPSC thread-affinity guard rejects cross-thread `Reactor` & `RawRing` access. -/
+def testRegSpscThreadGuard : IO Unit := do
+  -- 1. Cross-thread Reactor access caught by `Reactor.assertOwnerThread`
+  let reactorCaught ← Reactor.run (entries := 16) (bufferSlots := 2) (bufferSize := 512) do
+    let r ← UringM.getReactor
+    let task ← IO.asTask (prio := .dedicated) do
+      try
+        r.assertOwnerThread
+        return false
+      catch e =>
+        return (toString e).startsWith "SPSC violation"
+    match task.get with
+    | .ok ok => return ok
+    | .error e => throw e
+  -- 2. Cross-thread RawRing.enter caught by C shim `pthread_equal(r->owner_tid, pthread_self())`
+  let ring ← LinuxRing.openRing 8
+  let ringCaught ← do
+    let task ← IO.asTask (prio := .dedicated) do
+      try
+        let _ ← RawRing.enter ring.raw 0 0 0
+        return false
+      catch e =>
+        return (toString e).startsWith "SPSC violation"
+    match task.get with
+    | .ok ok => pure ok
+    | .error e => throw e
+  ring.close
+  if !reactorCaught || !ringCaught then
+    throw (IO.userError s!"R14 SPSC guard failed: reactor={reactorCaught}, ring={ringCaught}")
+  IO.println "[PASS] R14 Runtime SPSC thread-affinity guard (Reactor & RawRing cross-thread rejected)"
+
+/-- R15: `O_DIRECT` unaligned-size parallel copy (13,579B) + 1,000-fiber concurrent soak stress. -/
+def testRegDirectUnalignedAndSoak : IO Unit := do
+  -- 1. O_DIRECT unaligned copy (13,579 bytes — not a multiple of 4096!)
+  let srcPath := "/var/tmp/lean_uring_r15_direct_src.bin"
+  let dstPath := "/var/tmp/lean_uring_r15_direct_dst.bin"
+  let payload := ByteArray.mk <| (Array.range 13579).map fun i => UInt8.ofNat ((i * 17 + 3) % 251)
+  IO.FS.writeBinFile srcPath payload
+  let directRan ←
+    try
+      let copied ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 8192) do
+        Switch.run fun sw => do
+          let fSrc ← File.openReadAsync sw srcPath (direct := true)
+          let fDst ← File.openWriteAsync sw dstPath (direct := true)
+          Flow.copyFileParallel fSrc fDst (depth := 2) (direct := true)
+      if copied.toNat != payload.size then
+        throw (IO.userError s!"R15 O_DIRECT size mismatch: {copied} vs {payload.size}")
+      let got ← IO.FS.readBinFile dstPath
+      if got != payload then
+        throw (IO.userError "R15 O_DIRECT content mismatch")
+      pure true
+    catch e =>
+      -- Skip cleanly only if the host filesystem (e.g. tmpfs) rejects O_DIRECT with EINVAL
+      if UringError.isErrno e Errno.einval then pure false else throw e
+  try IO.FS.removeFile srcPath catch _ => pure ()
+  try IO.FS.removeFile dstPath catch _ => pure ()
+
+  -- 2. 1,000-fiber / 2,000-op high-concurrency soak on a 32-entry ring (heavy SQ/CQ wrap & backpressure)
+  let soakCountRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 1024) do
+    Switch.run fun sw => do
+      for _ in [:1000] do
+        sw.fork do
+          let _ ← sw.submitChecked .nop
+          let _ ← sw.submitChecked .nop
+          soakCountRef.modify (· + 2)
+      UringM.yield
+  let soakOps ← soakCountRef.get
+  if soakOps != 2000 then
+    throw (IO.userError s!"R15 soak expected 2000 ops, got {soakOps}")
+  IO.println s!"[PASS] R15 O_DIRECT unaligned 13579B copy (supported={directRan}) + 1000-fiber/2000-op soak"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1283,7 +1438,7 @@ def main : IO UInt32 := do
   testM12Splice
   testM12FilesystemOps
 
-  -- Hardening regression checks (R1–R10)
+  -- Hardening regression checks (R1–R15)
   testRegSqpollBackpressure
   testRegSwitchCancelMultishot
   testRegClosedHandleGuard
@@ -1294,6 +1449,11 @@ def main : IO UInt32 := do
   testRegSwitchSleepAndTimeoutCancel
   testRegFileReadAtChunking
   testRegAsyncRingManagedBuffers
+  testRegStructuredErrno
+  testRegIpv6ConnectAndAsyncSize
+  testRegMultishotBackpressure
+  testRegSpscThreadGuard
+  testRegDirectUnalignedAndSoak
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R10 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R15 checks passed ==="
   return 0
