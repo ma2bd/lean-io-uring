@@ -18,6 +18,7 @@ extern Uring.RawRegion.free
 extern Uring.RawRegion.readBytes
 extern Uring.RawRegion.slotAddr
 extern Uring.RawRegion.writeBytes
+extern Uring.RawRegion.zeroBytes
 extern Uring.RawRing.close
 extern Uring.RawRing.cqEntries
 extern Uring.RawRing.cqeFlags
@@ -45,6 +46,7 @@ extern _private.Uring.FFI.0.Uring.Posix.currentTidRaw
 extern _private.Uring.FFI.0.Uring.Posix.encodeSockaddrRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdCreateRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdSignalRaw
+extern _private.Uring.FFI.0.Uring.Posix.fallocateRaw
 extern _private.Uring.FFI.0.Uring.Posix.fileSizeRaw
 extern _private.Uring.FFI.0.Uring.Posix.ftruncateRaw
 extern _private.Uring.FFI.0.Uring.Posix.ignoreSigpipeRaw
