@@ -24,10 +24,12 @@ Key proved properties (zero `sorry`, standard axioms only, zero `Uring.FFI` impo
    `reapOneEventLinear`, `reapTickLoop`) preserves `SystemInv false` on `(engine, walRegion, exec)`
    AND `RegionInv txRegion` — inheriting all 7 theorems of `Uring.Spec.EndToEnd_system_safety` plus
    dual-slab `T5d/T5g/T7`.
-5. **Kernel-checked non-vacuity witness (`nonvac_uringReactor_unified_tick`):**
+5. **Kernel-checked non-vacuity witnesses (`nonvac_uringReactor_unified_tick` &
+   `nonvac_uringReactor_unified_roundtrip`):**
    Exhibits a concrete single-ring tick simultaneously flushing a `MSG_NOSIGNAL` client `send`
    (`txRegion`) AND a linked `WRITE_FIXED (IOSQE_IO_LINK)` + `FSYNC (FsyncFlags.datasync)`
-   (`walRegion`) in **one** `flushTick`, with weak-memory kernel execution and verified counts.
+   (`walRegion`) in **one** `flushTick`, followed by weak-memory kernel `RAStep` execution and
+   Perceus-linear `reapTickLoop` draining all 3 CQEs back to clean teardown!
 -/
 
 namespace Uring.Spec.Daemon
@@ -124,11 +126,49 @@ theorem walPipeline_fsync_eio_poisons
       wp'.poisoned? = some reason ∧
       wp'.inFlight? = none := by
   have hNeB : (fTok == b.writeTok) = false := beq_false_of_ne hNe
-  refine ⟨s!"WAL batch {b.batchId} fsync errno={fRes}",
-          { wp with inFlight? := none, poisoned? := some s!"WAL batch {b.batchId} fsync errno={fRes}" },
-          ?_, rfl, rfl⟩
+  cases hPois : wp.poisoned? with
+  | none =>
+    refine ⟨s!"WAL batch {b.batchId} fsync errno={fRes}",
+            { wp with inFlight? := none, poisoned? := some s!"WAL batch {b.batchId} fsync errno={fRes}" },
+            ?_, rfl, rfl⟩
+    unfold WalPipelineState.onWalCqe
+    simp [hIn, hNeB, hF, hPois, hW, hWNonNeg, hNeg]
+  | some prevReason =>
+    refine ⟨prevReason, { wp with inFlight? := none }, ?_, hPois, rfl⟩
+    unfold WalPipelineState.onWalCqe
+    simp [hIn, hNeB, hF, hPois, hW]
+
+/-- An unrecognized CQE token delivered to `WalPipelineState.onWalCqe` fails closed with `.ioFailed`
+and poisons `wp` rather than silently returning `.stillPending`. -/
+theorem walPipeline_unrecognized_token_poisons
+    (wp : WalPipelineState) (b : InFlightWalBatch) (tok : UInt64) (res : Int32)
+    (hIn : wp.inFlight? = some b)
+    (hNeW : tok ≠ b.writeTok) (hNeF : b.fsyncTok? ≠ some tok) :
+    ∃ reason wp',
+      wp.onWalCqe tok res = (.ioFailed b.batchId reason, wp') ∧
+      wp'.poisoned?.isSome = true := by
+  refine ⟨s!"WAL batch {b.batchId}: unexpected CQE token={tok}",
+          { wp with poisoned? := wp.poisoned?.orElse fun _ => some s!"WAL batch {b.batchId}: unexpected CQE token={tok}" },
+          ?_, ?_⟩
+  · unfold WalPipelineState.onWalCqe
+    simp [hIn, hNeW, hNeF]
+  · cases wp.poisoned? <;> rfl
+
+/-- Once `WalPipelineState` is poisoned, `onWalCqe` never clears `poisoned?` and never commits. -/
+theorem walPipeline_poisoned_sticky
+    (wp : WalPipelineState) (prev : String) (tok : UInt64) (res : Int32)
+    (hPois : wp.poisoned? = some prev) :
+    (wp.onWalCqe tok res).2.poisoned? = some prev ∧
+    ∀ bid w reqs, (wp.onWalCqe tok res).1 ≠ .committed bid w reqs := by
   unfold WalPipelineState.onWalCqe
-  simp [hIn, hNeB, hF, hW, hWNonNeg, hNeg]
+  cases wp.inFlight? with
+  | none =>
+    simp [hPois]
+  | some b =>
+    dsimp only
+    split
+    · simp [hPois]
+    · split <;> (simp only [hPois]; split <;> simp)
 
 /-! ### 2. Coupled Weak-Memory + Dual-Slab Invariant (`ReactorSystemInv`) -/
 
@@ -206,6 +246,32 @@ theorem reactor_allocTxSlot_preserves_inv {sqG cqG : RingGeometry}
     simp [hA] at h
     rcases h with ⟨rfl, rfl⟩
     exact ⟨hInv.sysInv, (hInv.txRegInv.alloc hA).1⟩
+
+/-- `releaseWalSlot` preserves `ReactorSystemInv`. -/
+theorem reactor_releaseWalSlot_preserves_inv {sqG cqG : RingGeometry}
+    {st st' : UringReactorState} {exec : RAExecState sqG cqG} {slot : SlotId}
+    (hInv : ReactorSystemInv st exec) (h : st.releaseWalSlot slot = .ok st') :
+    ReactorSystemInv st' exec := by
+  unfold UringReactorState.releaseWalSlot at h
+  cases hR : st.walRegion.release slot with
+  | error e => simp [hR, Except.map] at h
+  | ok reg' =>
+    simp [hR, Except.map] at h
+    cases h
+    exact ⟨(SystemStep.releaseBuf hR).preserves_inv hInv.sysInv, hInv.txRegInv⟩
+
+/-- `releaseTxSlot` preserves `ReactorSystemInv` (touching only `txRegion`). -/
+theorem reactor_releaseTxSlot_preserves_inv {sqG cqG : RingGeometry}
+    {st st' : UringReactorState} {exec : RAExecState sqG cqG} {slot : SlotId}
+    (hInv : ReactorSystemInv st exec) (h : st.releaseTxSlot slot = .ok st') :
+    ReactorSystemInv st' exec := by
+  unfold UringReactorState.releaseTxSlot at h
+  cases hR : st.txRegion.release slot with
+  | error e => simp [hR, Except.map] at h
+  | ok reg' =>
+    simp [hR, Except.map] at h
+    cases h
+    exact ⟨hInv.sysInv, hInv.txRegInv.release hR⟩
 
 /-- `submitAcceptMultishot` preserves `ReactorSystemInv`. -/
 theorem reactor_submitAcceptMultishot_preserves_inv {sqG cqG : RingGeometry}
@@ -336,6 +402,56 @@ theorem reactor_submitSignalRead_preserves_inv {sqG cqG : RingGeometry}
         rcases Prod.mk.inj h with ⟨hOk, rfl⟩
         rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
         exact ⟨reactor_submitOp_preserves_inv hInv.sysInv hS, hInv.txRegInv.markInFlight hM⟩
+
+/-- `submitConnectPeer` (`IORING_OP_CONNECT` using `txRegion`) preserves `ReactorSystemInv`. -/
+theorem reactor_submitConnectPeer_preserves_inv {sqG cqG : RingGeometry}
+    {st st' : UringReactorState} {exec exec' : RAExecState sqG cqG}
+    {peerId : UInt64} {fd : Int32} {slot : SlotId} {sockaddrAddr : UInt64} {sockaddrLen : UInt32}
+    {tok : UInt64}
+    (hInv : ReactorSystemInv st exec)
+    (h : (st.submitConnectPeer (m := RAExecM sqG cqG) peerId fd slot sockaddrAddr sockaddrLen).run exec =
+         (.ok (tok, st'), exec')) :
+    ReactorSystemInv st' exec' := by
+  unfold UringReactorState.submitConnectPeer at h
+  simp only [bind, StateT.bind, Bind.bind, pure, StateT.run] at h
+  cases hS : (st.engine.submitOp (m := RAExecM sqG cqG)
+      (.connect fd sockaddrAddr sockaddrLen) (.connectPeer peerId fd slot) (some slot) SqeFlags.none) exec with
+  | mk r1 ex1 =>
+    rw [hS] at h
+    cases r1 with
+    | error e => simp only [StateT.pure, Pure.pure] at h; cases h
+    | ok p1 =>
+      rcases p1 with ⟨t1, eng1⟩
+      dsimp only at h
+      cases hM : st.txRegion.markInFlight slot t1 with
+      | error e => simp only [hM, StateT.pure, Pure.pure] at h; cases h
+      | ok reg' =>
+        simp only [hM, StateT.pure, Pure.pure] at h
+        rcases Prod.mk.inj h with ⟨hOk, rfl⟩
+        rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
+        exact ⟨reactor_submitOp_preserves_inv hInv.sysInv hS, hInv.txRegInv.markInFlight hM⟩
+
+/-- `submitCloseFd` (`IORING_OP_CLOSE`) preserves `ReactorSystemInv`. -/
+theorem reactor_submitCloseFd_preserves_inv {sqG cqG : RingGeometry}
+    {st st' : UringReactorState} {exec exec' : RAExecState sqG cqG}
+    {fd : Int32} {tok : UInt64}
+    (hInv : ReactorSystemInv st exec)
+    (h : (st.submitCloseFd (m := RAExecM sqG cqG) fd).run exec = (.ok (tok, st'), exec')) :
+    ReactorSystemInv st' exec' := by
+  unfold UringReactorState.submitCloseFd at h
+  simp only [bind, StateT.bind, Bind.bind, pure, StateT.run] at h
+  cases hS : (st.engine.submitOp (m := RAExecM sqG cqG)
+      (.close fd) (.closeFd fd) none SqeFlags.none) exec with
+  | mk r1 ex1 =>
+    rw [hS] at h
+    cases r1 with
+    | error e => simp only [StateT.pure, Pure.pure] at h; cases h
+    | ok p1 =>
+      rcases p1 with ⟨t1, eng1⟩
+      simp only [StateT.pure, Pure.pure] at h
+      rcases Prod.mk.inj h with ⟨hOk, rfl⟩
+      rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
+      exact ⟨reactor_submitOp_preserves_inv hInv.sysInv hS, hInv.txRegInv⟩
 
 /-- `submitLinkedWalBatch` (linked `WRITE_FIXED [IOSQE_IO_LINK]` + `FSYNC [FsyncFlags.datasync]`
 on `walRegion`) preserves `ReactorSystemInv`. -/
@@ -814,5 +930,231 @@ theorem nonvac_uringReactor_unified_tick :
         (.ok p, rWitnessFlPair.2) := Prod.ext hF rfl
     have hInv5 := reactor_flushTick_preserves_inv hInv4 hFlRun
     exact ⟨p.2, rWitnessFlPair.2, hInv5, hInv5.sysInv.noFault, hFlCheck.1.1, hFlCheck.1.2, hFlCheck.2⟩
+
+private def rWitnessSt5 : UringReactorState :=
+  match rWitnessFlPair.1 with | .ok (_, st) => st | .error _ => rWitnessSt4
+
+private def rWitnessExec5 : RAExecState reactorWitnessGeom reactorWitnessGeom := rWitnessFlPair.2
+
+private def rWitnessTokS : UInt64 :=
+  match rWitnessSendPair.1 with | .ok (t, _) => t | .error _ => 0
+
+private def rWitnessTokW : UInt64 :=
+  match rWitnessSt4.wal.inFlight? with | some b => b.writeTok | none => 0
+
+private def rWitnessTokF : UInt64 :=
+  match rWitnessSt4.wal.inFlight? with | some b => b.fsyncTok?.getD 0 | none => 0
+
+private def rWitnessSqeS : RawSqe :=
+  (CoreOp.send 7 0x20000 64 MsgFlags.nosignal).toRawSqe rWitnessTokS SqeFlags.none
+
+private def rWitnessSqeW : RawSqe :=
+  (CoreOp.writeFixed 3 rWitnessWalSlot.index.toUInt16 0x10000 76 0).toRawSqe rWitnessTokW SqeFlags.ioLink
+
+private def rWitnessSqeF : RawSqe :=
+  (CoreOp.fsync 3 FsyncFlags.datasync).toRawSqe rWitnessTokF SqeFlags.none
+
+private def rWitnessCqeS : RawCqe := { userData := rWitnessTokS, res := 64, flags := 0 }
+private def rWitnessCqeW : RawCqe := { userData := rWitnessTokW, res := 76, flags := 0 }
+private def rWitnessCqeF : RawCqe := { userData := rWitnessTokF, res := 0, flags := 0 }
+
+private def rWK1 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWitnessExec5.world with
+    kernelCachedSqTail := rWitnessExec5.world.sqPublishedTail
+    kernelSqView := rWitnessExec5.world.kernelSqView.merge rWitnessExec5.world.sqTailReleaseView }
+
+private def rWK2 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK1 with
+    sqHead := rWK1.sqHead + 1
+    sqHeadReleaseView := rWK1.kernelSqView
+    inKernel := rWitnessSqeS :: rWK1.inKernel }
+
+private def rWK3 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK2 with
+    sqHead := rWK2.sqHead + 1
+    sqHeadReleaseView := rWK2.kernelSqView
+    inKernel := rWitnessSqeW :: rWK2.inKernel }
+
+private def rWK4 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK3 with
+    sqHead := rWK3.sqHead + 1
+    sqHeadReleaseView := rWK3.kernelSqView
+    inKernel := rWitnessSqeF :: rWK3.inKernel }
+
+private def rWK5 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK4 with inKernel := [rWitnessSqeW, rWitnessSqeS], overflow := rWitnessCqeF :: rWK4.overflow }
+
+private def rWK6 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK5 with inKernel := [rWitnessSqeS], overflow := rWitnessCqeW :: rWK5.overflow }
+
+private def rWK7 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  { rWK6 with inKernel := [], overflow := rWitnessCqeS :: rWK6.overflow }
+
+private def rWK8 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  let s := reactorWitnessGeom.slot (UInt32.ofNat rWK7.cqTail)
+  let ts := (rWK7.cqMem s).latestTimestamp + 1
+  { rWK7 with
+    cqMem := rWK7.writeCqMem s rWitnessCqeS
+    kernelCqView := rWK7.kernelCqView.update s ts
+    cqTail := rWK7.cqTail + 1
+    cqTailReleaseView := rWK7.kernelCqView.update s ts
+    overflow := [rWitnessCqeW, rWitnessCqeF] }
+
+private def rWK9 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  let s := reactorWitnessGeom.slot (UInt32.ofNat rWK8.cqTail)
+  let ts := (rWK8.cqMem s).latestTimestamp + 1
+  { rWK8 with
+    cqMem := rWK8.writeCqMem s rWitnessCqeF
+    kernelCqView := rWK8.kernelCqView.update s ts
+    cqTail := rWK8.cqTail + 1
+    cqTailReleaseView := rWK8.kernelCqView.update s ts
+    overflow := [rWitnessCqeW] }
+
+private def rWK10 : RAWorld reactorWitnessGeom reactorWitnessGeom :=
+  let s := reactorWitnessGeom.slot (UInt32.ofNat rWK9.cqTail)
+  let ts := (rWK9.cqMem s).latestTimestamp + 1
+  { rWK9 with
+    cqMem := rWK9.writeCqMem s rWitnessCqeW
+    kernelCqView := rWK9.kernelCqView.update s ts
+    cqTail := rWK9.cqTail + 1
+    cqTailReleaseView := rWK9.kernelCqView.update s ts
+    overflow := [] }
+
+private def rWitnessExecK : RAExecState reactorWitnessGeom reactorWitnessGeom :=
+  { rWitnessExec5 with world := rWK10 }
+
+private def rWitnessReapPair :=
+  (UringReactorState.reapTickLoop (m := RAExecM reactorWitnessGeom reactorWitnessGeom) 4 rWitnessSt5 []).run rWitnessExecK
+
+/-- **Full Round-Trip Non-Vacuity Witness (`nonvac_uringReactor_unified_roundtrip`):**
+Continues `nonvac_uringReactor_unified_tick` through 10 weak-memory kernel `RAStep` transitions
+(consuming all 3 SQEs and posting the client `send` CQE + adversarial LIFO `fsync`/`writeFixed`
+CQEs) followed by Perceus-linear `UringReactorState.reapTickLoop`, proving `ReactorSystemInv`,
+`faulted = false`, `isCleanForTeardown = true`, and zero in-flight slots across both DMA slabs
+and `CoreEngine`! -/
+theorem nonvac_uringReactor_unified_roundtrip :
+    ∃ (st : UringReactorState) (exec : RAExecState reactorWitnessGeom reactorWitnessGeom),
+      ReactorSystemInv st exec ∧
+      exec.faulted = false ∧
+      st.isCleanForTeardown = true ∧
+      st.walRegion.inFlightCount = 0 ∧
+      st.txRegion.inFlightCount = 0 ∧
+      st.engine.inFlightCount = 0 := by
+  have hInv0 : ReactorSystemInv rWitnessInit.1 rWitnessInit.2 :=
+    ReactorSystemInv.init reactorWitnessGeom reactorWitnessGeom 2 2 65536 4096 (by decide) (by decide)
+  have hPreOk :
+      (rWitnessInit.1.allocTxSlot.isOk && rWitnessSt1.allocWalSlot.isOk &&
+       rWitnessSendPair.1.isOk && rWitnessWalPair.1.isOk && rWitnessFlPair.1.isOk) = true := by
+    decide +kernel
+  simp only [Bool.and_eq_true] at hPreOk
+  rcases hPreOk with ⟨⟨⟨⟨hTxOk, hWalOk⟩, hSendOk⟩, hWalSubOk⟩, hFlOk⟩
+  have hTxEq : rWitnessInit.1.allocTxSlot = .ok (rWitnessTxSlot, rWitnessSt1) := by
+    unfold rWitnessTxSlot rWitnessSt1
+    cases h : rWitnessInit.1.allocTxSlot with
+    | error e => rw [h] at hTxOk; cases hTxOk
+    | ok p => rfl
+  have hWalEq : rWitnessSt1.allocWalSlot = .ok (rWitnessWalSlot, rWitnessSt2) := by
+    unfold rWitnessWalSlot rWitnessSt2
+    cases h : rWitnessSt1.allocWalSlot with
+    | error e => rw [h] at hWalOk; cases hWalOk
+    | ok p => rfl
+  have hSendRun : (rWitnessSt2.submitSendNoSignal (m := RAExecM reactorWitnessGeom reactorWitnessGeom) false 1 7 rWitnessTxSlot 0x20000 64).run rWitnessInit.2 =
+      (.ok (rWitnessTokS, rWitnessSt3), rWitnessSendPair.2) := by
+    change rWitnessSendPair = (.ok (rWitnessTokS, rWitnessSt3), rWitnessSendPair.2)
+    unfold rWitnessTokS rWitnessSt3
+    cases h : rWitnessSendPair.1 with
+    | error e => rw [h] at hSendOk; cases hSendOk
+    | ok p => exact Prod.ext (by rw [h]) rfl
+  have hWalEx : ∃ bid, (rWitnessSt3.submitLinkedWalBatch (m := RAExecM reactorWitnessGeom reactorWitnessGeom) 3 rWitnessWalSlot 0x10000 76 0 [101] true).run rWitnessSendPair.2 =
+      (.ok (bid, rWitnessSt4), rWitnessWalPair.2) := by
+    change ∃ bid, rWitnessWalPair = (.ok (bid, rWitnessSt4), rWitnessWalPair.2)
+    unfold rWitnessSt4
+    cases h : rWitnessWalPair.1 with
+    | error e => rw [h] at hWalSubOk; cases hWalSubOk
+    | ok p => exact ⟨p.1, Prod.ext (by rw [h]) rfl⟩
+  rcases hWalEx with ⟨bid, hWalRun⟩
+  have hFlEx : ∃ n, (rWitnessSt4.flushTick (m := RAExecM reactorWitnessGeom reactorWitnessGeom) 1).run rWitnessWalPair.2 =
+      (.ok (n, rWitnessSt5), rWitnessExec5) := by
+    change ∃ n, rWitnessFlPair = (.ok (n, rWitnessSt5), rWitnessExec5)
+    unfold rWitnessSt5 rWitnessExec5
+    cases h : rWitnessFlPair.1 with
+    | error e => rw [h] at hFlOk; cases hFlOk
+    | ok p => exact ⟨p.1, Prod.ext (by rw [h]) rfl⟩
+  rcases hFlEx with ⟨nFl, hFlRun⟩
+  have hInv5 : ReactorSystemInv rWitnessSt5 rWitnessExec5 :=
+    reactor_flushTick_preserves_inv
+      (reactor_submitLinkedWalBatch_preserves_inv
+        (reactor_submitSendNoSignal_preserves_inv
+          (reactor_allocWalSlot_preserves_inv
+            (reactor_allocTxSlot_preserves_inv hInv0 hTxEq) hWalEq) hSendRun) hWalRun) hFlRun
+  -- 10 weak-memory kernel RASteps (3 consumes + 3 execs + 3 posts with adversarial LIFO on WAL)
+  have hK1 : RAStep rWitnessExec5.world .kernelLoadSqTail rWK1 := RAStep.kernelLoadSqTail
+  have hS1 := (SystemStep.kernelStep (sys := reactorToSystem rWitnessSt5 rWitnessExec5) (by trivial) hK1).preserves_inv hInv5.sysInv
+  have hReadS : (rWK1.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK1.sqHead))).CanRead
+      (rWK1.kernelSqView (reactorWitnessGeom.slot (UInt32.ofNat rWK1.sqHead))) rWitnessSqeS := by
+    refine ⟨(rWK1.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK1.sqHead))).latestTimestamp, ?_, by decide +kernel⟩
+    have hV : (rWK1.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK1.sqHead))).latestValue = rWitnessSqeS := by decide +kernel
+    rw [← hV]; exact List.mem_cons_self
+  have hK2 : RAStep rWK1 (.kernelConsumeSqe rWitnessSqeS) rWK2 := RAStep.kernelConsumeSqe (by decide +kernel) hReadS
+  have hS2 := (SystemStep.kernelStep (by trivial) hK2).preserves_inv hS1
+  have hReadW : (rWK2.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK2.sqHead))).CanRead
+      (rWK2.kernelSqView (reactorWitnessGeom.slot (UInt32.ofNat rWK2.sqHead))) rWitnessSqeW := by
+    refine ⟨(rWK2.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK2.sqHead))).latestTimestamp, ?_, by decide +kernel⟩
+    have hV : (rWK2.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK2.sqHead))).latestValue = rWitnessSqeW := by decide +kernel
+    rw [← hV]; exact List.mem_cons_self
+  have hK3 : RAStep rWK2 (.kernelConsumeSqe rWitnessSqeW) rWK3 := RAStep.kernelConsumeSqe (by decide +kernel) hReadW
+  have hS3 := (SystemStep.kernelStep (by trivial) hK3).preserves_inv hS2
+  have hReadF : (rWK3.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK3.sqHead))).CanRead
+      (rWK3.kernelSqView (reactorWitnessGeom.slot (UInt32.ofNat rWK3.sqHead))) rWitnessSqeF := by
+    refine ⟨(rWK3.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK3.sqHead))).latestTimestamp, ?_, by decide +kernel⟩
+    have hV : (rWK3.sqMem (reactorWitnessGeom.slot (UInt32.ofNat rWK3.sqHead))).latestValue = rWitnessSqeF := by decide +kernel
+    rw [← hV]; exact List.mem_cons_self
+  have hK4 : RAStep rWK3 (.kernelConsumeSqe rWitnessSqeF) rWK4 := RAStep.kernelConsumeSqe (by decide +kernel) hReadF
+  have hS4 := (SystemStep.kernelStep (by trivial) hK4).preserves_inv hS3
+  have hK5 : RAStep rWK4 (.kernelExec rWitnessSqeF rWitnessCqeF) rWK5 :=
+    RAStep.kernelExec (pre := []) (post := [rWitnessSqeW, rWitnessSqeS]) (by decide +kernel) rfl
+  have hS5 := (SystemStep.kernelStep (by trivial) hK5).preserves_inv hS4
+  have hK6 : RAStep rWK5 (.kernelExec rWitnessSqeW rWitnessCqeW) rWK6 :=
+    RAStep.kernelExec (pre := []) (post := [rWitnessSqeS]) rfl rfl
+  have hS6 := (SystemStep.kernelStep (by trivial) hK6).preserves_inv hS5
+  have hK7 : RAStep rWK6 (.kernelExec rWitnessSqeS rWitnessCqeS) rWK7 :=
+    RAStep.kernelExec (pre := []) (post := []) rfl rfl
+  have hS7 := (SystemStep.kernelStep (by trivial) hK7).preserves_inv hS6
+  have hK8 : RAStep rWK7 (.kernelPostCqe rWitnessCqeS) rWK8 :=
+    RAStep.kernelPostCqe (pre := []) (post := [rWitnessCqeW, rWitnessCqeF]) (by decide +kernel) (by decide +kernel)
+  have hS8 := (SystemStep.kernelStep (by trivial) hK8).preserves_inv hS7
+  have hK9 : RAStep rWK8 (.kernelPostCqe rWitnessCqeF) rWK9 :=
+    RAStep.kernelPostCqe (pre := [rWitnessCqeW]) (post := []) (by decide +kernel) rfl
+  have hS9 := (SystemStep.kernelStep (by trivial) hK9).preserves_inv hS8
+  have hK10 : RAStep rWK9 (.kernelPostCqe rWitnessCqeW) rWK10 :=
+    RAStep.kernelPostCqe (pre := []) (post := []) (by decide +kernel) rfl
+  have hInvK : ReactorSystemInv rWitnessSt5 rWitnessExecK :=
+    ⟨(SystemStep.kernelStep (by trivial) hK10).preserves_inv hS9, hInv5.txRegInv⟩
+  have hNGW : NoGenWrap rWitnessSt5.engine.table 4 := by
+    have hAll : ∀ j : Fin rWitnessSt5.engine.table.slots.size,
+        rWitnessSt5.engine.table.slots[j.val].generation.toNat + 4 < UserData.genLimit := by decide +kernel
+    intro i hi; exact hAll ⟨i, hi⟩
+  have hReapCheck :
+      (match rWitnessReapPair.1 with
+       | .ok (_, stF) =>
+         stF.isCleanForTeardown &&
+         stF.walRegion.inFlightCount == 0 &&
+         stF.txRegion.inFlightCount == 0 &&
+         stF.engine.inFlightCount == 0
+       | .error _ => false) = true := by decide +kernel
+  have hReapEq :
+      (UringReactorState.reapTickLoop (m := RAExecM reactorWitnessGeom reactorWitnessGeom) 4 rWitnessSt5 []).run rWitnessExecK =
+      rWitnessReapPair := rfl
+  cases hPair : rWitnessReapPair with
+  | mk resF execF =>
+    rw [hPair] at hReapCheck hReapEq
+    cases resF with
+    | error e => simp at hReapCheck
+    | ok p =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hReapCheck
+      have hInvF := reactor_reapTickLoop_preserves_inv 4 rWitnessSt5 p.2 [] p.1 rWitnessExecK execF
+        hInvK hNGW hReapEq
+      exact ⟨p.2, execF, hInvF, hInvF.sysInv.noFault,
+             hReapCheck.1.1.1, hReapCheck.1.1.2, hReapCheck.1.2, hReapCheck.2⟩
 
 end Uring.Spec.Daemon

@@ -12,8 +12,12 @@ Layer 4 unified single-ring network + WAL reactor built directly on `Uring.Daemo
   with strictly linear `IO.Ref.swap` (`Perceus RC = 1`, zero `InFlightTable.slots` copying).
 - Isolates peer (`bgid = 0`) vs. client (`bgid = 1`) `RawBufferRing`s and WAL (`walRaw`,
   registered via `IORING_REGISTER_BUFFERS`) vs. TX (`txRaw`, unregistered) DMA slabs.
-- Plugs into any sans-I/O protocol engine via `SansIoTransport` (e.g. `nghttp2` + OpenSSL BIO
-  in `lean-etcd`, or custom gRPC/RPC framing in sibling daemons) and any WAL sector-padding
+- Enforces at most 1 in-flight `IORING_OP_SEND` (`MSG_NOSIGNAL`) per connection with lossless
+  short-write retry and pre-allocated TX slots (zero dropped outbound bytes on TX slab or SQ
+  pressure).
+- Supports both synchronous (`commitWalChunks`) and non-blocking overlapped group-commit WAL
+  pipelining (`enqueueWalFrame` → `dispatchStagedWal` → `takeWalCompletions`) on the same ring.
+- Plugs into any sans-I/O protocol engine via `SansIoTransport` and any WAL sector-padding
   format via `DirectPadSpec`.
 -/
 
@@ -52,11 +56,15 @@ structure ReactorConfig where
   preallocBytes    : UInt64 := defaultPreallocChunkBytes
 
 private structure ConnEntry where
-  connId : UInt64
-  fd : Int32
-  bp : ConnBackpressure := {}
-  txInFlight : Nat := 0
-  closing : Bool := false
+  connId    : UInt64
+  fd        : Int32
+  bp        : ConnBackpressure := {}
+  /-- Single in-flight `IORING_OP_SEND` buffer (max 1 per connection prevents stream reordering
+  and enables exact short-write tail recovery). -/
+  txActive  : Option ByteArray := none
+  /-- Unsent outbound bytes buffered from short TCP sends or transient SQ/TX-slab pressure. -/
+  txPending : ByteArray := ByteArray.empty
+  closing   : Bool := false
 
 /-- Encode a relative timeout in milliseconds as a 16-byte Linux `struct __kernel_timespec`. -/
 def encodeKernelTimespecMs (ms : UInt32) : ByteArray := Id.run do
@@ -77,36 +85,45 @@ private def concatChunks (chunks : Array ByteArray) : ByteArray :=
 
 /-- Unified Linux `lean-io-uring` `CoreEngine` network + WAL reactor driver. -/
 structure LinuxReactorDriver where
-  cfg                : ReactorConfig
-  ring               : LinuxRing
-  walRaw             : RawRegion
-  txRaw              : RawRegion
-  peerBufRing        : RawBufferRing
-  clientBufRing      : RawBufferRing
-  transport          : SansIoTransport
-  listenFd           : Int32
-  boundPort          : UInt16
-  sigFd              : Int32
-  walFd              : Int32
-  walDirectDsyncFd?  : Option Int32
-  walDirectNoSyncFd? : Option Int32
-  directPad?         : Option DirectPadSpec
-  stateRef           : IO.Ref UringReactorState
-  connsRef           : IO.Ref (Array ConnEntry)
-  walOffsetRef       : IO.Ref UInt64
-  walAllocEndRef     : IO.Ref UInt64
-  timeoutArmedRef    : IO.Ref Bool
-  acceptArmedRef     : IO.Ref Bool
-  shutdownRef        : IO.Ref Bool
-  closedRef          : IO.Ref Bool
+  private mk ::
+  /-- Active sizing configuration. -/
+  cfg                        : ReactorConfig
+  /-- Bound local TCP port number (`port = 0` resolves to the OS-assigned ephemeral port). -/
+  boundPort                  : UInt16
+  private ring               : LinuxRing
+  private walRaw             : RawRegion
+  private txRaw              : RawRegion
+  private peerBufRing        : RawBufferRing
+  private clientBufRing      : RawBufferRing
+  private transport          : SansIoTransport
+  private listenFd           : Int32
+  private sigFd              : Int32
+  private walFd              : Int32
+  private walDirectDsyncFd?  : Option Int32
+  private walDirectNoSyncFd? : Option Int32
+  private directPad?         : Option DirectPadSpec
+  private stateRef           : IO.Ref UringReactorState
+  private connsRef           : IO.Ref (Array ConnEntry)
+  private walOffsetRef       : IO.Ref UInt64
+  private walAllocEndRef     : IO.Ref UInt64
+  private walPendingBatchRef : IO.Ref (Option (UInt64 × UInt64))
+  private walDoneRef         : IO.Ref (Array WalBatchEvent)
+  private timeoutArmedRef    : IO.Ref Bool
+  private acceptArmedRef     : IO.Ref Bool
+  private shutdownRef        : IO.Ref Bool
+  private closedRef          : IO.Ref Bool
 
-/-- Linearly check out `UringReactorState` via `IO.Ref.swap` (`RC = 1`, zero `slots` copy). -/
+/-- Linearly check out `UringReactorState` via `IO.Ref.swap` (`RC = 1`, zero `slots` copy),
+always restoring the returned `UringReactorState` before propagating any error (never leaving
+`emptyDummy` behind). -/
 @[inline] private def withState {α : Type} (drv : LinuxReactorDriver)
-    (f : UringReactorState → IO (α × UringReactorState)) : IO α := do
+    (f : UringReactorState → IO (Except IO.Error α × UringReactorState)) : IO α := do
   let st ← drv.stateRef.swap UringReactorState.emptyDummy
   let (res, st') ← f st
   drv.stateRef.set st'
-  return res
+  match res with
+  | .ok a => return a
+  | .error e => throw e
 
 private def findConnIdx (conns : Array ConnEntry) (connId : UInt64) : Option Nat :=
   let rec go (i : Nat) : Option Nat :=
@@ -120,94 +137,134 @@ private def removeConnAt (conns : Array ConnEntry) (idx : Nat) : Array ConnEntry
 
 private def armClientAccept (drv : LinuxReactorDriver) : IO Unit := do
   if ← drv.acceptArmedRef.get then return
-  let ok ← withState drv fun st => do
+  withState drv fun st => do
     match ← LinuxM.exec drv.ring (st.submitAcceptMultishot drv.listenFd false) with
-    | .ok (_, st') => return (Except.ok (), st')
-    | .error e => return (Except.error e, st)
-  match ok with
-  | .ok () => drv.acceptArmedRef.set true
-  | .error e => throw (IO.userError s!"LinuxReactor: submitAcceptMultishot failed: {e}")
+    | .ok (_, st') => return (.ok (), st')
+    | .error e => return (.error (IO.userError s!"LinuxReactor: submitAcceptMultishot failed: {e}"), st)
+  drv.acceptArmedRef.set true
 
 private def armSignalRead (drv : LinuxReactorDriver) : IO Unit := do
-  let res ← withState drv fun st => do
+  withState drv fun st => do
     match st.allocTxSlot with
-    | .error e => return (Except.error e, st)
+    | .error e => return (.error (IO.userError s!"LinuxReactor: submitSignalRead alloc failed: {e}"), st)
     | .ok (slot, st1) =>
       let addr ← drv.txRaw.slotAddr slot.index
       match ← LinuxM.exec drv.ring (st1.submitSignalRead drv.sigFd slot addr) with
-      | .ok (_, st2) => return (Except.ok (), st2)
+      | .ok (_, st2) => return (.ok (), st2)
       | .error e =>
         let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
-        return (Except.error e, stRel)
-  match res with
-  | .ok () => pure ()
-  | .error e => throw (IO.userError s!"LinuxReactor: submitSignalRead failed: {e}")
+        return (.error (IO.userError s!"LinuxReactor: submitSignalRead failed: {e}"), stRel)
 
 private def armTickTimeout (drv : LinuxReactorDriver) (timeoutMs : UInt32) : IO Unit := do
   if ← drv.timeoutArmedRef.get then return
   let armed ← withState drv fun st => do
     match st.allocTxSlot with
-    | .error _ => return (false, st)
+    | .error _ => return (.ok false, st)
     | .ok (slot, st1) =>
-      drv.txRaw.writeBytes slot.index 0 (encodeKernelTimespecMs timeoutMs)
-      let addr ← drv.txRaw.slotAddr slot.index
-      match ← LinuxM.exec drv.ring (st1.submitTickTimeout slot addr) with
-      | .ok (_, st2) => return (true, st2)
+      let writeRes : Except IO.Error Unit ←
+        try
+          drv.txRaw.writeBytes slot.index 0 (encodeKernelTimespecMs timeoutMs)
+          pure (.ok ())
+        catch e => pure (.error e)
+      match writeRes with
       | .error _ =>
         let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
-        return (false, stRel)
+        return (.ok false, stRel)
+      | .ok () =>
+        let addr ← drv.txRaw.slotAddr slot.index
+        match ← LinuxM.exec drv.ring (st1.submitTickTimeout slot addr) with
+        | .ok (_, st2) => return (.ok true, st2)
+        | .error _ =>
+          let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
+          return (.ok false, stRel)
   if armed then drv.timeoutArmedRef.set true
 
 private def finishCloseConn (drv : LinuxReactorDriver) (connId : UInt64) (fd : Int32) : IO Unit := do
-  drv.transport.onConnClose connId
+  try drv.transport.onConnClose connId catch _ => pure ()
   let conns ← drv.connsRef.get
   if let some idx := findConnIdx conns connId then
     drv.connsRef.set (removeConnAt conns idx)
   let ok ← withState drv fun st => do
     match ← LinuxM.exec drv.ring (st.submitCloseFd fd) with
-    | .ok (_, st') => return (true, st')
-    | .error _ => return (false, st)
+    | .ok (_, st') => return (.ok true, st')
+    | .error _ => return (.ok false, st)
   if !ok then
     try Posix.closeFd fd catch _ => pure ()
 
 /-- Drain outbound protocol bytes across active connections into `CoreOp.send (MSG_NOSIGNAL)`
-using `txRegion`, re-arm backpressured `recvMultishot` sockets, and close drained sockets. -/
+using `txRegion` (at most 1 in-flight send per connection, allocating the TX slot before calling
+`takeConnOut` so outbound bytes are never dropped), re-arm backpressured `recvMultishot` sockets,
+and close drained sockets. -/
 def LinuxReactorDriver.flushOutbound (drv : LinuxReactorDriver) : IO Unit := do
   let conns ← drv.connsRef.get
   let mut toClose : Array (UInt64 × Int32) := #[]
   let mut updated := conns
+  let maxTx := drv.cfg.txSlotSize.toNat
   for i in [:updated.size] do
     if h : i < updated.size then
       let mut ce := updated[i]
-      let mut keepSending := true
-      while keepSending do
-        let out ← drv.transport.takeConnOut ce.connId drv.cfg.txSlotSize
-        if out.size == 0 then
-          keepSending := false
-        else
-          let sent ← withState drv fun st => do
-            match st.allocTxSlot with
-            | .error _ => return (false, st)
-            | .ok (slot, st1) =>
-              drv.txRaw.writeBytes slot.index 0 out
-              let addr ← drv.txRaw.slotAddr slot.index
-              match ← LinuxM.exec drv.ring (st1.submitSendNoSignal false ce.connId ce.fd slot addr out.size.toUInt32) with
-              | .ok (_, st2) => return (true, st2)
-              | .error _ =>
+      if ce.txActive.isNone then
+        -- Allocate a TX slot BEFORE pulling from `transport.takeConnOut` so TX slab exhaustion
+        -- never drops outbound bytes!
+        let (nextActive?, nextPending, failedSend) ← withState drv fun st => do
+          match st.allocTxSlot with
+          | .error _ => return (.ok (none, ce.txPending, false), st)
+          | .ok (slot, st1) =>
+            let takeRes : Except IO.Error (ByteArray × ByteArray) ←
+              try
+                if ce.txPending.size > 0 then
+                  let n := min ce.txPending.size maxTx
+                  pure (.ok (ce.txPending.extract 0 n, ce.txPending.extract n ce.txPending.size))
+                else
+                  let out ← drv.transport.takeConnOut ce.connId drv.cfg.txSlotSize
+                  if out.size ≤ maxTx then
+                    pure (.ok (out, ByteArray.empty))
+                  else
+                    pure (.ok (out.extract 0 maxTx, out.extract maxTx out.size))
+              catch e => pure (.error e)
+            match takeRes with
+            | .error _ =>
+              let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
+              return (.ok (none, ce.txPending, true), stRel)
+            | .ok (out, restPending) =>
+              if out.size == 0 then
                 let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
-                return (false, stRel)
-          if sent then
-            ce := { ce with txInFlight := ce.txInFlight + 1, bp := ce.bp.onDrain out.size }
-          else
-            keepSending := false
-      if !ce.closing && ce.bp.needsRearm then
+                return (.ok (none, restPending, false), stRel)
+              else
+                let writeRes : Except IO.Error Unit ←
+                  try
+                    drv.txRaw.writeBytes slot.index 0 out
+                    pure (.ok ())
+                  catch e => pure (.error e)
+                match writeRes with
+                | .error _ =>
+                  let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
+                  return (.ok (none, out ++ restPending, true), stRel)
+                | .ok () =>
+                  let addr ← drv.txRaw.slotAddr slot.index
+                  match ← LinuxM.exec drv.ring (st1.submitSendNoSignal false ce.connId ce.fd slot addr out.size.toUInt32) with
+                  | .ok (_, st2) => return (.ok (some out, restPending, false), st2)
+                  | .error _ =>
+                    let stRel := match st1.releaseTxSlot slot with | .ok s => s | .error _ => st1
+                    -- Preserve `out` at the front of `txPending` so zero bytes are lost on SQ full
+                    return (.ok (none, out ++ restPending, false), stRel)
+        ce := {
+          ce with
+          txActive := nextActive?
+          txPending := nextPending
+          closing := ce.closing || failedSend
+          bp := { ce.bp with paused := if nextPending.size ≤ ce.bp.lowWater then false else ce.bp.paused }
+        }
+      if !ce.closing && ce.bp.needsRearm && ce.txPending.size ≤ ce.bp.lowWater then
         let armed ← withState drv fun st => do
           match ← LinuxM.exec drv.ring (st.submitRecvMultishot false ce.connId ce.fd) with
-          | .ok (_, st') => return (true, st')
-          | .error _ => return (false, st)
+          | .ok (_, st') => return (.ok true, st')
+          | .error _ => return (.ok false, st)
         if armed then ce := { ce with bp := ce.bp.markArmed }
-      let shouldClose ← drv.transport.connShouldClose ce.connId
-      if (shouldClose || ce.closing) && ce.txInFlight == 0 then
+      let shouldClose ←
+        try drv.transport.connShouldClose ce.connId
+        catch _ => pure true
+      if (shouldClose || ce.closing) && ce.txActive.isNone && ce.txPending.isEmpty then
         toClose := toClose.push (ce.connId, ce.fd)
       updated := updated.set i ce h
   drv.connsRef.set updated
@@ -227,13 +284,13 @@ private def handleCompleted (drv : LinuxReactorDriver) (comp : CompletedOp React
           let cid ← drv.transport.onConnOpen cfd
           let armed ← withState drv fun st => do
             match ← LinuxM.exec drv.ring (st.submitRecvMultishot false cid cfd) with
-            | .ok (_, st') => return (true, st')
-            | .error _ => return (false, st)
+            | .ok (_, st') => return (.ok true, st')
+            | .error _ => return (.ok false, st)
           if armed then
             let ce : ConnEntry := { connId := cid, fd := cfd, bp := { recvArmed := true } }
             drv.connsRef.modify (fun arr => arr.push ce)
           else
-            drv.transport.onConnClose cid
+            try drv.transport.onConnClose cid catch _ => pure ()
             try Posix.closeFd cfd catch _ => pure ()
           pure (.ok ())
         catch e =>
@@ -253,21 +310,34 @@ private def handleCompleted (drv : LinuxReactorDriver) (comp : CompletedOp React
           drv.clientBufRing.recycle bid
           pure bytes
         | none => pure ByteArray.empty
-      if data.size > 0 then
-        drv.transport.onConnFeed connId data
+      let feedOk : Bool ←
+        if data.size > 0 then
+          try
+            drv.transport.onConnFeed connId data
+            pure true
+          catch _ => pure false
+        else
+          pure true
       let conns ← drv.connsRef.get
       if let some idx := findConnIdx conns connId then
         if h : idx < conns.size then
           let ce := conns[idx]
-          let bp' := ce.bp.onRecv data.size hasMore
-          let mut ce' := { ce with bp := bp' }
-          if !hasMore && bp'.needsRearm then
-            let armed ← withState drv fun st => do
-              match ← LinuxM.exec drv.ring (st.submitRecvMultishot false connId ce.fd) with
-              | .ok (_, st') => return (true, st')
-              | .error _ => return (false, st)
-            if armed then ce' := { ce' with bp := bp'.markArmed }
-          drv.connsRef.set (conns.set idx ce' h)
+          if !feedOk then
+            let ce' := { ce with closing := true, bp := { ce.bp with recvArmed := hasMore } }
+            drv.connsRef.set (conns.set idx ce' h)
+          else
+            -- `onConnFeed` consumed `data` synchronously into the sans-I/O codec; drain `data.size`
+            -- from inbound backlog while keeping `paused = true` if outbound `txPending` is backed up.
+            let bp1 := (ce.bp.onRecv data.size hasMore).onDrain data.size
+            let bp2 := if ce.txPending.size ≥ bp1.highWater then { bp1 with paused := true } else bp1
+            let mut ce' := { ce with bp := bp2 }
+            if !hasMore && bp2.needsRearm && !ce.closing then
+              let armed ← withState drv fun st => do
+                match ← LinuxM.exec drv.ring (st.submitRecvMultishot false connId ce.fd) with
+                | .ok (_, st') => return (.ok true, st')
+                | .error _ => return (.ok false, st)
+              if armed then ce' := { ce' with bp := bp2.markArmed }
+            drv.connsRef.set (conns.set idx ce' h)
     else
       if let some bid := bid? then drv.clientBufRing.recycle bid
       let isEnobufs := comp.cqe.errno? == some Errno.enobufs
@@ -279,18 +349,40 @@ private def handleCompleted (drv : LinuxReactorDriver) (comp : CompletedOp React
             let ce' := { ce with bp := { ce.bp with recvArmed := false } }
             drv.connsRef.set (conns.set idx ce' h)
           else
-            drv.transport.onConnFeed connId ByteArray.empty
+            try drv.transport.onConnFeed connId ByteArray.empty catch _ => pure ()
             let ce' := { ce with closing := true, bp := { ce.bp with recvArmed := false } }
             drv.connsRef.set (conns.set idx ce' h)
+  | .recvPeer _peerId _fd =>
+    if let some bid := comp.cqe.bufferId? then
+      drv.peerBufRing.recycle bid
   | .sendSock _isPeer connId _fd _slot =>
     let conns ← drv.connsRef.get
     if let some idx := findConnIdx conns connId then
       if h : idx < conns.size then
         let ce := conns[idx]
+        let (nextPending, failed) :=
+          if comp.cqe.res ≤ 0 then
+            (ce.txPending, true)
+          else
+            match ce.txActive with
+            | none => (ce.txPending, false)
+            | some buf =>
+              let sent := comp.cqe.res.toNatClampNeg
+              if sent < buf.size then
+                -- Short TCP write: requeue the exact unsent suffix at the front of `txPending`
+                (buf.extract sent buf.size ++ ce.txPending, false)
+              else
+                (ce.txPending, false)
+        let bp' := {
+          ce.bp with
+          paused := if nextPending.size ≤ ce.bp.lowWater then false else ce.bp.paused
+        }
         let ce' := {
           ce with
-          txInFlight := ce.txInFlight - 1
-          closing := ce.closing || comp.cqe.res < 0
+          txActive := none
+          txPending := nextPending
+          closing := ce.closing || failed
+          bp := bp'
         }
         drv.connsRef.set (conns.set idx ce' h)
   | .tickTimeout _slot =>
@@ -300,23 +392,33 @@ private def handleCompleted (drv : LinuxReactorDriver) (comp : CompletedOp React
       drv.shutdownRef.set true
     else
       try armSignalRead drv catch _ => pure ()
-  | .acceptPeer | .recvPeer _ _ | .connectPeer _ _ _ | .closeFd _ | .walWrite _ _ | .walFsync _ =>
+  | .acceptPeer | .connectPeer _ _ _ | .closeFd _ | .walWrite _ _ | .walFsync _ =>
     pure ()
 
 private def reapReady (drv : LinuxReactorDriver) : IO (Array WalBatchEvent) := do
-  let res ← withState drv fun st => do
+  let events ← withState drv fun st => do
     match ← LinuxM.exec drv.ring (UringReactorState.reapTickLoop 256 st []) with
-    | .error e => return (Except.error e, st)
-    | .ok (events, st') => return (Except.ok events, st')
-  match res with
-  | .error e => throw (IO.userError s!"LinuxReactor: reapTickLoop failed: {e}")
-  | .ok events =>
-    let mut wevs : Array WalBatchEvent := #[]
-    for (comp, wev?) in events do
-      handleCompleted drv comp
-      if let some wev := wev? then
-        wevs := wevs.push wev
-    return wevs
+    | .error e => return (.error (IO.userError s!"LinuxReactor: reapTickLoop failed: {e}"), st)
+    | .ok (evs, st') => return (.ok evs, st')
+  let mut wevs : Array WalBatchEvent := #[]
+  for (comp, wev?) in events do
+    handleCompleted drv comp
+    if let some wev := wev? then
+      match wev with
+      | .committed bid _ _ =>
+        if let some (pBid, pWriteLen) ← drv.walPendingBatchRef.get then
+          if pBid == bid then
+            drv.walOffsetRef.modify (· + pWriteLen)
+            drv.walPendingBatchRef.set none
+        drv.walDoneRef.modify (·.push wev)
+      | .ioFailed bid _ =>
+        if let some (pBid, _) ← drv.walPendingBatchRef.get then
+          if pBid == bid then
+            drv.walPendingBatchRef.set none
+        drv.walDoneRef.modify (·.push wev)
+      | .stillPending => pure ()
+      wevs := wevs.push wev
+  return wevs
 
 private def ensureWalPrealloc (drv : LinuxReactorDriver) (dfd : Int32) (off needLen : UInt64) : IO Unit := do
   let allocEnd ← drv.walAllocEndRef.get
@@ -325,8 +427,20 @@ private def ensureWalPrealloc (drv : LinuxReactorDriver) (dfd : Int32) (off need
     Posix.fallocate dfd start drv.cfg.preallocBytes
     drv.walAllocEndRef.set (start + drv.cfg.preallocBytes)
 
-private def commitWalSlice (drv : LinuxReactorDriver) (slice : ByteArray) (sync : Bool) : IO Unit := do
-  if slice.size == 0 then return
+private def maxWalSliceBytes (drv : LinuxReactorDriver) : Nat :=
+  match drv.directPad? with
+  | some p =>
+    let slotSz := drv.cfg.walSlotSize.toNat
+    if p.blockSize > 0 && slotSz > p.blockSize then
+      -- Round down to an exact multiple of `blockSize` so non-final slices in multi-slice
+      -- commits never require mid-frame skip-pad headers!
+      ((slotSz - p.blockSize) / p.blockSize) * p.blockSize
+    else
+      slotSz
+  | none => drv.cfg.walSlotSize.toNat
+
+private def submitWalSliceAsync (drv : LinuxReactorDriver) (slice : ByteArray)
+    (reqIds : List UInt64) (sync : Bool) (minComplete : UInt32) : IO (UInt64 × UInt64) := do
   if slice.size > drv.cfg.walSlotSize.toNat then
     throw (IO.userError s!"LinuxReactor: WAL slice {slice.size} exceeds slot size {drv.cfg.walSlotSize}")
   let off ← drv.walOffsetRef.get
@@ -346,31 +460,70 @@ private def commitWalSlice (drv : LinuxReactorDriver) (slice : ByteArray) (sync 
   if useDirect then
     ensureWalPrealloc drv targetFd off writeLen.toUInt64
 
-  let bidRes ← withState drv fun st0 => do
+  let bid ← withState drv fun st0 => do
     match st0.allocWalSlot with
-    | .error e => return (Except.error e, st0)
+    | .error e => return (.error (IO.userError s!"LinuxReactor: WAL slot alloc failed: {e}"), st0)
     | .ok (slot, st1) =>
-      drv.walRaw.writeBytes slot.index 0 slice
-      if useDirect && padTotal > 0 then
-        if padHdr.size > 0 then
-          drv.walRaw.writeBytes slot.index slice.size.toUInt32 padHdr
-        if padTotal > padHdr.size then
-          RawRegion.zeroBytes drv.walRaw slot.index (slice.size + padHdr.size).toUInt32 (padTotal - padHdr.size).toUInt32
-      let addr ← drv.walRaw.slotAddr slot.index
-      match ← LinuxM.exec drv.ring (st1.submitLinkedWalBatch targetFd slot addr writeLen.toUInt32 off [0] linkFsync) with
+      let copyRes : Except IO.Error Unit ←
+        try
+          drv.walRaw.writeBytes slot.index 0 slice
+          if useDirect && padTotal > 0 then
+            if padHdr.size > 0 then
+              drv.walRaw.writeBytes slot.index slice.size.toUInt32 padHdr
+            if padTotal > padHdr.size then
+              RawRegion.zeroBytes drv.walRaw slot.index (slice.size + padHdr.size).toUInt32 (padTotal - padHdr.size).toUInt32
+          pure (.ok ())
+        catch e => pure (.error e)
+      match copyRes with
       | .error e =>
         let stRel := match st1.releaseWalSlot slot with | .ok s => s | .error _ => st1
-        return (Except.error e, stRel)
-      | .ok (bid, st2) =>
-        let minC : UInt32 := if linkFsync then 2 else 1
-        match ← LinuxM.exec drv.ring (st2.flushTick minC) with
-        | .error e => return (Except.error e, st2)
-        | .ok (_, st3) => return (Except.ok bid, st3)
+        return (.error e, stRel)
+      | .ok () =>
+        let addr ← drv.walRaw.slotAddr slot.index
+        match ← LinuxM.exec drv.ring (st1.submitLinkedWalBatch targetFd slot addr writeLen.toUInt32 off reqIds linkFsync) with
+        | .error e =>
+          let stRel := match st1.releaseWalSlot slot with | .ok s => s | .error _ => st1
+          return (.error (IO.userError s!"LinuxReactor: WAL submit failed: {e}"), stRel)
+        | .ok (bid, st2) =>
+          let minC : UInt32 := if minComplete == 0 then 0 else if linkFsync then 2 else 1
+          match ← LinuxM.exec drv.ring (st2.flushTick minC) with
+          | .error e => return (.error (IO.userError s!"LinuxReactor: WAL flushTick failed: {e}"), st2)
+          | .ok (_, st3) => return (.ok bid, st3)
+  drv.walPendingBatchRef.set (some (bid, writeLen.toUInt64))
+  return (bid, writeLen.toUInt64)
 
-  let bid ← match bidRes with
-    | .ok b => pure b
-    | .error e => throw (IO.userError s!"LinuxReactor: WAL submit/flush failed: {e}")
+/-- Stage a WAL frame into the unified reactor's non-blocking group-commit accumulator (`WalPipelineState.staged`). -/
+def LinuxReactorDriver.enqueueWalFrame (drv : LinuxReactorDriver) (reqId : UInt64)
+    (frame : ByteArray) : IO Unit := do
+  withState drv fun st =>
+    return (.ok (), { st with wal := st.wal.enqueue reqId frame })
 
+/-- Non-blocking dispatch of the next staged WAL group-commit batch (`≤ 1` chain in flight).
+Returns `some batchId` if a batch was launched onto the ring, or `none` if idle/busy/poisoned. -/
+def LinuxReactorDriver.dispatchStagedWal (drv : LinuxReactorDriver) (sync : Bool := true) :
+    IO (Option UInt64) := do
+  let maxBytes := maxWalSliceBytes drv
+  let popped? ← withState drv fun st => do
+    if !st.wal.canDispatch then
+      return (.ok none, st)
+    let (batch, rem) := WalPipelineState.takeFitBatch st.wal.staged maxBytes
+    if batch.isEmpty then
+      return (.ok none, st)
+    return (.ok (some batch), { st with wal := { st.wal with staged := rem } })
+  let some batch := popped? | return none
+  let totalBytes := batch.foldl (fun acc it => acc + it.frame.size) 0
+  let packed := batch.foldl (fun acc it => acc ++ it.frame) (ByteArray.emptyWithCapacity totalBytes)
+  let reqIds := batch.map (·.reqId)
+  let (bid, _) ← submitWalSliceAsync drv packed reqIds sync 0
+  return some bid
+
+/-- Drain all completed `WalBatchEvent`s harvested asynchronously during `pollEvent` ticks. -/
+def LinuxReactorDriver.takeWalCompletions (drv : LinuxReactorDriver) : IO (Array WalBatchEvent) :=
+  drv.walDoneRef.swap #[]
+
+private def commitWalSlice (drv : LinuxReactorDriver) (slice : ByteArray) (sync : Bool) : IO Unit := do
+  if slice.size == 0 then return
+  let (bid, _) ← submitWalSliceAsync drv slice [0] sync 1
   let mut done := false
   let mut failReason? : Option String := none
   while !done do
@@ -384,31 +537,37 @@ private def commitWalSlice (drv : LinuxReactorDriver) (slice : ByteArray) (sync 
           failReason? := some reason
       | .stillPending => pure ()
     if !done then
-      let fRes ← withState drv fun stW => do
+      withState drv fun stW => do
         match ← LinuxM.exec drv.ring (stW.flushTick 1) with
-        | .error e => return (Except.error e, stW)
-        | .ok (_, stW') => return (Except.ok (), stW')
-      if let .error e := fRes then
-        throw (IO.userError s!"LinuxReactor: WAL wait flushTick failed: {e}")
+        | .error e => return (.error (IO.userError s!"LinuxReactor: WAL wait flushTick failed: {e}"), stW)
+        | .ok (_, stW') => return (.ok (), stW')
+  -- Remove the synchronous batch completion from `walDoneRef` so async consumers never see duplicates
+  drv.walDoneRef.modify fun arr => arr.filter fun ev =>
+    match ev with
+    | .committed bid' _ _ | .ioFailed bid' _ => bid' != bid
+    | .stillPending => false
   match failReason? with
   | some reason => throw (IO.userError s!"LinuxReactor WAL I/O failure: {reason}")
-  | none => drv.walOffsetRef.set (off + writeLen.toUInt64)
+  | none => pure ()
 
-/-- Commit arbitrarily large WAL chunks through the unified ring's registered WAL DMA slab. -/
+/-- Commit arbitrarily large WAL chunks through the unified ring's registered WAL DMA slab.
+In `O_DIRECT | O_DSYNC` mode, non-final slices are aligned to `blockSize` and every slice uses
+`O_DSYNC` when `sync = true` so multi-slice writes are fully durable without mid-frame padding. -/
 def LinuxReactorDriver.commitWalChunks (drv : LinuxReactorDriver) (chunks : Array ByteArray)
     (sync : Bool) : IO Nat := do
   let flat := concatChunks chunks
   if flat.size == 0 then return 0
-  let padReserve := match drv.directPad? with | some p => p.blockSize | none => 0
-  let maxChunk :=
-    if drv.cfg.walSlotSize.toNat > padReserve then drv.cfg.walSlotSize.toNat - padReserve
-    else drv.cfg.walSlotSize.toNat
+  let maxChunk := maxWalSliceBytes drv
+  let directMode := drv.walDirectDsyncFd?.isSome
   let mut off : Nat := 0
   while off < flat.size do
     let nextOff := min (off + maxChunk) flat.size
     let slice := flat.extract off nextOff
     let isLast := nextOff == flat.size
-    commitWalSlice drv slice (sync && isLast)
+    -- On O_DIRECT|O_DSYNC, O_DSYNC only guarantees durability for THAT write's byte range,
+    -- so sync every slice; on buffered linked WRITE_FIXED -> FSYNC, a final fdatasync covers all slices.
+    let sliceSync := if directMode then sync else (sync && isLast)
+    commitWalSlice drv slice sliceSync
     off := nextOff
   return flat.size
 
@@ -439,63 +598,58 @@ def LinuxReactorDriver.pollEvent (drv : LinuxReactorDriver) (timeoutMs : UInt32)
   drv.flushOutbound
   let queued ← drv.transport.popEvent
   if queued != 0 then
-    let _ ← withState drv fun st => do
+    withState drv fun st => do
       match ← LinuxM.exec drv.ring (st.flushTick 0) with
-      | .ok (_, st') => return ((), st')
-      | .error _ => return ((), st)
+      | .ok (_, st') => return (.ok (), st')
+      | .error e => return (.error (IO.userError s!"LinuxReactor: pollEvent flushTick(0) failed: {e}"), st)
     return queued
 
   armTickTimeout drv timeoutMs
-  let _ ← withState drv fun st => do
+  withState drv fun st => do
     match ← LinuxM.exec drv.ring (st.flushTick 1) with
-    | .ok (_, st') => return ((), st')
-    | .error _ => return ((), st)
+    | .ok (_, st') => return (.ok (), st')
+    | .error e => return (.error (IO.userError s!"LinuxReactor: pollEvent flushTick(1) failed: {e}"), st)
 
   let _ ← reapReady drv
   if ← drv.shutdownRef.get then return shutdownEventCode
   drv.flushOutbound
-  let _ ← withState drv fun st2 => do
+  withState drv fun st2 => do
     match ← LinuxM.exec drv.ring (st2.flushTick 0) with
-    | .ok (_, st2') => return ((), st2')
-    | .error _ => return ((), st2)
+    | .ok (_, st2') => return (.ok (), st2')
+    | .error e => return (.error (IO.userError s!"LinuxReactor: pollEvent post-flushTick(0) failed: {e}"), st2)
   drv.transport.popEvent
 
-/-- Cleanly close the unified `io_uring` reactor, releasing all buffer rings, DMA slabs, fds,
-protocol state, and the `LinuxRing` itself. -/
+/-- Cleanly close the unified `io_uring` reactor, closing the kernel `LinuxRing` **before**
+unmapping `walRaw`, `txRaw`, and provided buffer rings so the kernel cancels and completes all
+in-flight requests prior to DMA `munmap`. -/
 def LinuxReactorDriver.close (drv : LinuxReactorDriver) : IO Unit := do
   if ← drv.closedRef.get then return
   drv.closedRef.set true
-  try drv.flushOutbound catch _ => pure ()
   let conns ← drv.connsRef.get
   for ce in conns do
     try Posix.closeFd ce.fd catch _ => pure ()
   drv.connsRef.set #[]
   try drv.transport.stop catch _ => pure ()
-  try drv.ring.unregisterBuffers catch _ => pure ()
+  try Posix.closeFd drv.listenFd catch _ => pure ()
+  try Posix.closeFd drv.sigFd catch _ => pure ()
+  let st ← drv.stateRef.get
+  if st.isCleanForTeardown then
+    try drv.ring.unregisterBuffers catch _ => pure ()
+  -- Close the ring fd BEFORE unmapping DMA slabs / buffer rings so kernel tears down
+  -- any armed `signalRead` / `acceptMultishot` / `tickTimeout` ops before `munmap`.
+  drv.ring.close
   try RawBufferRing.destroy drv.ring.raw drv.clientBufRing catch _ => pure ()
   try RawBufferRing.destroy drv.ring.raw drv.peerBufRing catch _ => pure ()
   drv.walRaw.free
   drv.txRaw.free
-  try Posix.closeFd drv.listenFd catch _ => pure ()
-  try Posix.closeFd drv.sigFd catch _ => pure ()
   if let some fd := drv.walDirectNoSyncFd? then try Posix.closeFd fd catch _ => pure ()
   if let some fd := drv.walDirectDsyncFd? then try Posix.closeFd fd catch _ => pure ()
   try Posix.closeFd drv.walFd catch _ => pure ()
-  drv.ring.close
 
-/-- Open a unified Linux `lean-io-uring` `CoreEngine` network + WAL reactor listening on
-`host:port` (`port = 0` picks an ephemeral port, exposed in `drv.boundPort`) and persisting WAL
-frames to `walPath` on the **exact same `LinuxRing`**. -/
-def openStrict (host : String) (port : UInt16) (walPath : System.FilePath)
-    (mkTransport : IO SansIoTransport) (directPad? : Option DirectPadSpec := none)
-    (cfg : ReactorConfig := {}) : IO LinuxReactorDriver := do
-  Posix.ignoreSigpipe
-  let ring ← openRingFast cfg.ringEntries
-  let mut walRaw? : Option RawRegion := none
-  let mut walRegistered := false
-  let mut txRaw? : Option RawRegion := none
-  let mut peerBr? : Option RawBufferRing := none
-  let mut clientBr? : Option RawBufferRing := none
+private def finishOpenReactor (host : String) (port : UInt16) (walPath : System.FilePath)
+    (mkTransport : IO SansIoTransport) (directPad? : Option DirectPadSpec)
+    (cfg : ReactorConfig) (ring : LinuxRing) (walRaw txRaw : RawRegion)
+    (peerBufRing clientBufRing : RawBufferRing) : IO LinuxReactorDriver := do
   let mut listenFd? : Option Int32 := none
   let mut sigFd? : Option Int32 := none
   let mut walFd? : Option Int32 := none
@@ -503,16 +657,6 @@ def openStrict (host : String) (port : UInt16) (walPath : System.FilePath)
   let mut walDirectNoSyncFd? : Option Int32 := none
   let mut transport? : Option SansIoTransport := none
   try
-    let walRaw ← RawRegion.alloc cfg.walSlotCount cfg.walSlotSize
-    walRaw? := some walRaw
-    ring.registerBuffers walRaw
-    walRegistered := true
-    let txRaw ← RawRegion.alloc cfg.txSlotCount cfg.txSlotSize
-    txRaw? := some txRaw
-    let peerBufRing ← RawBufferRing.create ring.raw cfg.peerBufEntries cfg.recvBufSize peerBgid
-    peerBr? := some peerBufRing
-    let clientBufRing ← RawBufferRing.create ring.raw cfg.clientBufEntries cfg.recvBufSize clientBgid
-    clientBr? := some clientBufRing
     let (listenFd, boundPort) ← Posix.tcpListenAddr host port 256
     listenFd? := some listenFd
     let sigFd ← Posix.signalfdTermInt
@@ -532,13 +676,15 @@ def openStrict (host : String) (port : UInt16) (walPath : System.FilePath)
     let initState ← LinuxM.exec ring
       (UringReactorState.init cfg.walSlotCount.toNat cfg.txSlotCount.toNat cfg.walSlotSize cfg.txSlotSize true)
     let drv : LinuxReactorDriver := {
-      cfg, ring, walRaw, txRaw, peerBufRing, clientBufRing,
-      transport, listenFd, boundPort, sigFd, walFd,
+      cfg, boundPort, ring, walRaw, txRaw, peerBufRing, clientBufRing,
+      transport, listenFd, sigFd, walFd,
       walDirectDsyncFd?, walDirectNoSyncFd?, directPad?,
       stateRef := ← IO.mkRef initState,
       connsRef := ← IO.mkRef #[],
       walOffsetRef := ← IO.mkRef initOffset,
       walAllocEndRef := ← IO.mkRef allocEnd,
+      walPendingBatchRef := ← IO.mkRef none,
+      walDoneRef := ← IO.mkRef #[],
       timeoutArmedRef := ← IO.mkRef false,
       acceptArmedRef := ← IO.mkRef false,
       shutdownRef := ← IO.mkRef false,
@@ -546,33 +692,81 @@ def openStrict (host : String) (port : UInt16) (walPath : System.FilePath)
     }
     armClientAccept drv
     armSignalRead drv
-    let flRes ← withState drv fun stA => do
+    withState drv fun stA => do
       match ← LinuxM.exec ring (stA.flushTick 0) with
-      | .ok (_, stA') => return (Except.ok (), stA')
-      | .error e => return (Except.error e, stA)
-    if let .error e := flRes then
-      throw (IO.userError s!"LinuxReactor: initial flushTick failed: {e}")
+      | .ok (_, stA') => return (.ok (), stA')
+      | .error e => return (.error (IO.userError s!"LinuxReactor: initial flushTick failed: {e}"), stA)
     return drv
   catch e =>
     if let some t := transport? then try t.stop catch _ => pure ()
+    if let some fd := listenFd? then try Posix.closeFd fd catch _ => pure ()
+    if let some fd := sigFd? then try Posix.closeFd fd catch _ => pure ()
+    -- Close ring BEFORE unmapping DMA slabs / buffer rings
+    ring.close
+    try RawBufferRing.destroy ring.raw clientBufRing catch _ => pure ()
+    try RawBufferRing.destroy ring.raw peerBufRing catch _ => pure ()
+    txRaw.free
+    walRaw.free
     if let some fd := walDirectNoSyncFd? then try Posix.closeFd fd catch _ => pure ()
     if let some fd := walDirectDsyncFd? then try Posix.closeFd fd catch _ => pure ()
     if let some fd := walFd? then try Posix.closeFd fd catch _ => pure ()
-    if let some fd := sigFd? then try Posix.closeFd fd catch _ => pure ()
-    if let some fd := listenFd? then try Posix.closeFd fd catch _ => pure ()
-    if let some br := clientBr? then try RawBufferRing.destroy ring.raw br catch _ => pure ()
-    if let some br := peerBr? then try RawBufferRing.destroy ring.raw br catch _ => pure ()
-    if let some r := txRaw? then r.free
-    if walRegistered then try ring.unregisterBuffers catch _ => pure ()
-    if let some r := walRaw? then r.free
-    ring.close
     throw e
 
-/-- Best-effort open returning `none` if `io_uring` is unavailable on this OS/container. -/
+/-- Open a unified Linux `lean-io-uring` `CoreEngine` network + WAL reactor listening on
+`host:port` (`port = 0` picks an ephemeral port, exposed in `drv.boundPort`) and persisting WAL
+frames to `walPath` on the **exact same `LinuxRing`**. -/
+def openStrict (host : String) (port : UInt16) (walPath : System.FilePath)
+    (mkTransport : IO SansIoTransport) (directPad? : Option DirectPadSpec := none)
+    (cfg : ReactorConfig := {}) : IO LinuxReactorDriver := do
+  Posix.ignoreSigpipe
+  let ring ← openRingFast cfg.ringEntries
+  let walRaw ← try RawRegion.alloc cfg.walSlotCount cfg.walSlotSize catch e =>
+    ring.close; throw e
+  try ring.registerBuffers walRaw catch e =>
+    ring.close; walRaw.free; throw e
+  let txRaw ← try RawRegion.alloc cfg.txSlotCount cfg.txSlotSize catch e =>
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close; walRaw.free; throw e
+  let peerBufRing ← try RawBufferRing.create ring.raw cfg.peerBufEntries cfg.recvBufSize peerBgid catch e =>
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close; txRaw.free; walRaw.free; throw e
+  let clientBufRing ← try RawBufferRing.create ring.raw cfg.clientBufEntries cfg.recvBufSize clientBgid catch e =>
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close
+    try RawBufferRing.destroy ring.raw peerBufRing catch _ => pure ()
+    txRaw.free; walRaw.free; throw e
+  finishOpenReactor host port walPath mkTransport directPad? cfg ring walRaw txRaw peerBufRing clientBufRing
+
+/-- Best-effort open returning `none` if `io_uring`, `IORING_REGISTER_BUFFERS`, or
+`IORING_REGISTER_PBUF_RING` is unavailable on this OS/container (while still propagating genuine
+bind, filesystem, or transport initialization errors). -/
 def tryOpen (host : String) (port : UInt16) (walPath : System.FilePath)
     (mkTransport : IO SansIoTransport) (directPad? : Option DirectPadSpec := none)
     (cfg : ReactorConfig := {}) : IO (Option LinuxReactorDriver) := do
-  try some <$> openStrict host port walPath mkTransport directPad? cfg
-  catch _ => pure none
+  try Posix.ignoreSigpipe catch _ => return none
+  let ring? : Option LinuxRing ← try some <$> openRingFast cfg.ringEntries catch _ => pure none
+  let some ring := ring? | return none
+  let walRaw? : Option RawRegion ← try some <$> RawRegion.alloc cfg.walSlotCount cfg.walSlotSize catch _ => pure none
+  let some walRaw := walRaw? | do ring.close; return none
+  let regOk : Bool ← try ring.registerBuffers walRaw; pure true catch _ => pure false
+  if !regOk then
+    ring.close; walRaw.free; return none
+  let txRaw? : Option RawRegion ← try some <$> RawRegion.alloc cfg.txSlotCount cfg.txSlotSize catch _ => pure none
+  let some txRaw := txRaw? | do
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close; walRaw.free; return none
+  let peerBr? : Option RawBufferRing ←
+    try some <$> RawBufferRing.create ring.raw cfg.peerBufEntries cfg.recvBufSize peerBgid catch _ => pure none
+  let some peerBufRing := peerBr? | do
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close; txRaw.free; walRaw.free; return none
+  let clientBr? : Option RawBufferRing ←
+    try some <$> RawBufferRing.create ring.raw cfg.clientBufEntries cfg.recvBufSize clientBgid catch _ => pure none
+  let some clientBufRing := clientBr? | do
+    try ring.unregisterBuffers catch _ => pure ()
+    ring.close
+    try RawBufferRing.destroy ring.raw peerBufRing catch _ => pure ()
+    txRaw.free; walRaw.free; return none
+  some <$> finishOpenReactor host port walPath mkTransport directPad? cfg ring walRaw txRaw peerBufRing clientBufRing
 
 end Uring.Daemon.LinuxReactor

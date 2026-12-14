@@ -314,8 +314,7 @@ theorem uringWal_submitLinkedWrite_reach {sqG cqG : RingGeometry}
             rw [hSub2] at hRun
             cases r2 with
             | error e =>
-              cases hFlErr : (eng1.flush (m := RAExecM sqG cqG) 1 false) ex2 with
-              | mk _ _ => simp [StateT.bind, StateT.pure, Pure.pure] at hRun; cases hRun
+              simp [StateT.pure, Pure.pure] at hRun; cases hRun
             | ok p2 =>
               rcases p2 with ⟨fTok, eng2⟩
               simp only [StateT.bind, StateT.pure, Pure.pure, Bind.bind] at hRun
@@ -469,6 +468,164 @@ theorem uringWal_reapLinkedCommit_preserves_inv {sqG cqG : RingGeometry}
                   rcases hRun with ⟨⟨_, rfl⟩, rfl⟩
                   exact uringWal_reapLoop_preserves_inv pending 2 8 0 sys none none st' (some wRes) (some fRes) exec'
                     hInv hNGW hLoop
+
+/-- Exact correspondence between Perceus-linear `CoreEngine.reapOneLinear` and `CoreEngine.reapOne`. -/
+theorem wal_reapOneLinear_eq_reapOne {α : Type} {sqG cqG : RingGeometry}
+    (eng : CoreEngine α) (exec : RAExecState sqG cqG) :
+    match (eng.reapOneLinear (m := RAExecM sqG cqG)).run exec with
+    | (.error e, exec') => (eng.reapOne (m := RAExecM sqG cqG)).run exec = (.error e, exec')
+    | (.ok (none, eng'), exec') =>
+      eng' = eng ∧ (eng.reapOne (m := RAExecM sqG cqG)).run exec = (.ok none, exec')
+    | (.ok (some comp, eng'), exec') =>
+      (eng.reapOne (m := RAExecM sqG cqG)).run exec = (.ok (some (comp, eng')), exec') := by
+  cases eng with
+  | mk ring table =>
+    unfold CoreEngine.reapOneLinear CoreEngine.reapOne
+    simp only [bind, StateT.bind, pure, Pure.pure, StateT.run]
+    cases hPop : (ring.tryPopCqe (m := RAExecM sqG cqG)) exec with
+    | mk res ex1 =>
+      cases res with
+      | none => exact ⟨rfl, rfl⟩
+      | some p =>
+        rcases p with ⟨cqe, ring'⟩
+        dsimp only
+        by_cases hM : cqe.hasMore = true
+        · simp only [hM, ↓reduceIte]
+          cases hP : table.peek cqe.userData <;> rfl
+        · simp only [hM]
+          cases hC : table.complete cqe.userData <;> rfl
+
+/-- `reapLoopState` preserves `SystemInv false` when reaping completes (regardless of whether
+the reaped CQE `res` values are positive, short writes, or negative kernel `errno`s like `-EIO`). -/
+theorem uringWal_reapLoopState_preserves_inv {sqG cqG : RingGeometry}
+    (pending : PendingWalCommit) (totalExpected : Nat) :
+    ∀ (fuel reaped : Nat) (sys : SystemState WalOpKind sqG cqG)
+      (wRes fRes : Option Int32) (wRes' fRes' : Option Int32)
+      (st' : UringWalState) (exec' : RAExecState sqG cqG),
+      SystemInv false sys →
+      NoGenWrap sys.engine.table fuel →
+      (UringWalState.reapLoopState (m := RAExecM sqG cqG) pending totalExpected fuel reaped
+        (systemToWalState sys) wRes fRes).run sys.exec = ((.ok (wRes', fRes'), st'), exec') →
+      SystemInv false (walStateToSystem st' exec')
+  | 0, _, sys, _, _, _, _, st', exec', hInv, _, hRun => by
+    unfold UringWalState.reapLoopState at hRun
+    simp only [pure, StateT.pure, Pure.pure, StateT.run] at hRun
+    rcases Prod.mk.inj hRun with ⟨hPair, rfl⟩
+    rcases Prod.mk.inj hPair with ⟨_, rfl⟩
+    exact hInv
+  | fuel + 1, reaped, sys, wRes, fRes, wRes', fRes', st', exec', hInv, hNGW, hRun => by
+    unfold UringWalState.reapLoopState at hRun
+    simp only [bind, pure, StateT.run, systemToWalState] at hRun
+    split at hRun
+    · simp only [StateT.pure, Pure.pure] at hRun
+      rcases Prod.mk.inj hRun with ⟨hPair, rfl⟩
+      rcases Prod.mk.inj hPair with ⟨_, rfl⟩
+      exact hInv
+    · simp only [StateT.bind, Bind.bind] at hRun
+      have hEq := wal_reapOneLinear_eq_reapOne sys.engine sys.exec
+      cases hLin : (sys.engine.reapOneLinear (m := RAExecM sqG cqG)) sys.exec with
+      | mk r1 ex1 =>
+        rw [hLin] at hRun
+        simp only [StateT.run] at hEq
+        rw [hLin] at hEq
+        cases r1 with
+        | error e => simp only [StateT.pure, Pure.pure] at hRun; cases hRun
+        | ok p1 =>
+          rcases p1 with ⟨opt, eng1⟩
+          cases opt with
+          | none =>
+            rcases hEq with ⟨rfl, hReapNone⟩
+            dsimp only [StateT.bind, Bind.bind] at hRun
+            have hInv1 : SystemInv false { sys with exec := ex1 } :=
+              systemInv_after_reapOne_none hInv hReapNone
+            cases hFl : (sys.engine.flush (m := RAExecM sqG cqG) (totalExpected - reaped).toUInt32 false) ex1 with
+            | mk rFl ex2 =>
+              rw [hFl] at hRun
+              cases rFl with
+              | error e => simp only [StateT.pure, Pure.pure] at hRun; cases hRun
+              | ok pFl =>
+                rcases pFl with ⟨nFl, eng2⟩
+                dsimp only at hRun
+                have hStepFl : SystemStep false { sys with exec := ex1 }
+                    { engine := eng2, region := sys.region, exec := ex2 } :=
+                  SystemStep.flush hFl
+                have hInv2 := hStepFl.preserves_inv hInv1
+                have hNGW2 : NoGenWrap eng2.table fuel := (noGenWrap_after_flush hNGW hFl).mono (by omega)
+                exact uringWal_reapLoopState_preserves_inv pending totalExpected fuel reaped
+                  { engine := eng2, region := sys.region, exec := ex2 } wRes fRes wRes' fRes' st' exec'
+                  hInv2 hNGW2 hRun
+          | some comp =>
+            dsimp only at hRun
+            have hNoWrap1 : ∀ (h : (UserData.slotIndex comp.token).toNat < sys.engine.table.slots.size),
+                sys.engine.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UserData.genLimit := by
+              intro h; have := hNGW (UserData.slotIndex comp.token).toNat h; omega
+            have hNGW' := noGenWrap_after_reapOne hNGW hEq
+            split at hRun
+            · cases hRec : sys.region.reclaimFromKernel pending.slot comp.token with
+              | error e => simp only [hRec, StateT.pure, Pure.pure] at hRun; cases hRun
+              | ok reg1 =>
+                simp only [hRec] at hRun
+                cases hRel : reg1.release pending.slot with
+                | error e => simp only [hRel, StateT.pure, Pure.pure] at hRun; cases hRun
+                | ok reg2 =>
+                  simp only [hRel] at hRun
+                  have hStepRec : SystemStep false sys { engine := eng1, region := reg1, exec := ex1 } :=
+                    SystemStep.reapOneWithBuf hNoWrap1 hEq hRec
+                  have hStepRel : SystemStep false { engine := eng1, region := reg1, exec := ex1 }
+                      { engine := eng1, region := reg2, exec := ex1 } :=
+                    SystemStep.releaseBuf hRel
+                  have hInv2 := hStepRel.preserves_inv (hStepRec.preserves_inv hInv)
+                  exact uringWal_reapLoopState_preserves_inv pending totalExpected fuel (reaped + 1)
+                    { engine := eng1, region := reg2, exec := ex1 } (some comp.cqe.res) fRes wRes' fRes' st' exec'
+                    hInv2 hNGW' hRun
+            · split at hRun
+              · have hStepReap : SystemStep false sys { engine := eng1, region := sys.region, exec := ex1 } :=
+                  SystemStep.reapOne hNoWrap1 hEq
+                have hInv1 := hStepReap.preserves_inv hInv
+                exact uringWal_reapLoopState_preserves_inv pending totalExpected fuel (reaped + 1)
+                  { engine := eng1, region := sys.region, exec := ex1 } wRes (some comp.cqe.res) wRes' fRes' st' exec'
+                  hInv1 hNGW' hRun
+              · simp only [StateT.pure, Pure.pure] at hRun; cases hRun
+
+/-- `UringWalState.reapLinkedCommitState` preserves `SystemInv false` across **BOTH** `.ok` AND
+`.error` outcomes (negative `errno` such as `-EIO`/`-ENOSPC`, short writes, or missing CQEs),
+and always returns the exact post-reap `st'` / `exec'` without rolling back `cqHead` or DMA slots. -/
+theorem uringWal_reapLinkedCommitState_preserves_inv {sqG cqG : RingGeometry}
+    {sys : SystemState WalOpKind sqG cqG} {pending : PendingWalCommit}
+    {wRes? fRes? : Option Int32} {st' : UringWalState} {exec' : RAExecState sqG cqG}
+    (hInv : SystemInv false sys)
+    (hNGW : NoGenWrap sys.engine.table 8)
+    (hLoop : (UringWalState.reapLoopState (m := RAExecM sqG cqG) pending
+        (if pending.fsyncTok?.isSome then 2 else 1) 8 0 (systemToWalState sys) none none).run sys.exec =
+        ((.ok (wRes?, fRes?), st'), exec')) :
+    let r := ((systemToWalState sys).reapLinkedCommitState (m := RAExecM sqG cqG) pending).run sys.exec
+    r.1.2 = st' ∧ r.2 = exec' ∧ SystemInv false (walStateToSystem r.1.2 r.2) := by
+  have hInv' := uringWal_reapLoopState_preserves_inv pending (if pending.fsyncTok?.isSome then 2 else 1)
+    8 0 sys none none wRes? fRes? st' exec' hInv hNGW hLoop
+  have hEq :
+      (((systemToWalState sys).reapLinkedCommitState (m := RAExecM sqG cqG) pending).run sys.exec).1.2 = st' ∧
+      (((systemToWalState sys).reapLinkedCommitState (m := RAExecM sqG cqG) pending).run sys.exec).2 = exec' := by
+    unfold UringWalState.reapLinkedCommitState
+    simp only [bind, StateT.bind, pure, Pure.pure, StateT.run]
+    simp only [StateT.run] at hLoop
+    rw [hLoop]
+    cases wRes? with
+    | none => exact ⟨rfl, rfl⟩
+    | some wRes =>
+      dsimp only
+      split
+      · exact ⟨rfl, rfl⟩
+      · split
+        · exact ⟨rfl, rfl⟩
+        · cases pending.fsyncTok? with
+          | none => exact ⟨rfl, rfl⟩
+          | some _ =>
+            cases fRes? with
+            | none => exact ⟨rfl, rfl⟩
+            | some fRes =>
+              dsimp only
+              split <;> exact ⟨rfl, rfl⟩
+  exact ⟨hEq.1, hEq.2, hEq.1 ▸ hEq.2 ▸ hInv'⟩
 
 /-- `UringWalState.submitAndReapFsyncAll` (standalone full `IORING_OP_FSYNC` after `ftruncate(2)`)
 refines `Uring.Spec.SystemReach false`. -/
@@ -987,14 +1144,52 @@ theorem nonvac_uringWal_linkedCommit :
                 simp [hRec, hRel] at hZ
                 exact ⟨r1, r2, rfl, hRel, hZ⟩
           rcases hRecEx with ⟨reg1, reg2, hRec, hRel, hRegZ⟩
-          let sysR2 : SystemState WalOpKind walWitnessGeom walWitnessGeom :=
-            { engine := eng2, region := reg1, exec := execR2 }
           let sysF : SystemState WalOpKind walWitnessGeom walWitnessGeom :=
             { engine := eng2, region := reg2, exec := execR2 }
-          have hInvR2 : SystemInv false sysR2 :=
-            (SystemStep.reapOneWithBuf hNoWrap2 hReap2 hRec).preserves_inv hInvR1
-          have hInvF : SystemInv false sysF :=
-            (SystemStep.releaseBuf hRel).preserves_inv hInvR2
+          -- Assemble the full `UringWalState.reapLinkedCommit` execution on `witnessSysK`
+          -- and apply the capstone composition theorem `uringWal_linkedCommit_safety`!
+          have hReapLC :
+              ((systemToWalState witnessSysK).reapLinkedCommit (m := RAExecM walWitnessGeom walWitnessGeom) witnessPending).run witnessSysK.exec =
+              (.ok (witnessFrameLen, systemToWalState sysF), execR2) := by
+            have hFsome : witnessPending.fsyncTok?.isSome = true := by decide
+            have hTok1Ne : (witnessCqeF.userData == witnessPending.writeTok) = false := by decide
+            have hTok1F : (witnessPending.fsyncTok? == some witnessCqeF.userData) = true := by decide
+            have hTok2W : (witnessCqeW.userData == witnessPending.writeTok) = true := by decide
+            have hWNonNeg : ¬ (witnessCqeW.res < 0) := by decide
+            have hWMatch : (witnessCqeW.res != witnessFrameLen.toInt32) = false := by decide
+            have hFNonNeg : ¬ (witnessCqeF.res < 0) := by decide
+            have hExpEq : witnessPending.expectedBytes = witnessFrameLen := by decide
+            have h0Lt2 : ¬ (0 ≥ 2) := by decide
+            have h1Lt2 : ¬ (1 ≥ 2) := by decide
+            have hFTokEq : ∃ fT, witnessPending.fsyncTok? = some fT := by
+              cases hFT : witnessPending.fsyncTok? with
+              | none => rw [hFT] at hFsome; cases hFsome
+              | some fT => exact ⟨fT, rfl⟩
+            rcases hFTokEq with ⟨fT, hFT⟩
+            unfold UringWalState.reapLinkedCommit UringWalState.reapLoop
+            simp only [hFsome, h0Lt2, ↓reduceIte, bind, StateT.bind, pure, Pure.pure, StateT.run, systemToWalState]
+            simp only [StateT.run] at hReap1 hReap2
+            rw [hReap1]
+            simp only [comp1, hTok1Ne, Bool.false_eq_true, ↓reduceIte, hTok1F]
+            unfold UringWalState.reapLoop
+            simp only [Nat.zero_add, h1Lt2, ↓reduceIte, bind, StateT.bind, pure, Pure.pure]
+            dsimp only [sysR1] at hReap2
+            rw [hReap2]
+            simp only [comp2, hTok2W, ↓reduceIte, hRec, hRel]
+            unfold UringWalState.reapLoop
+            simp only [Nat.le_refl, ↓reduceIte, pure, StateT.pure, Pure.pure,
+                       hWNonNeg, hWMatch, Bool.false_eq_true, hFT, hFNonNeg, hExpEq, sysF]
+          have hReachK : SystemReach false (walStateToSystem witnessSt2 witnessExec2) witnessSysK :=
+            (((((((SystemReach.refl _).step (SystemStep.kernelStep (by trivial) hK1))
+              |>.step (SystemStep.kernelStep (by trivial) hK2))
+              |>.step (SystemStep.kernelStep (by trivial) hK3))
+              |>.step (SystemStep.kernelStep (by trivial) hK4))
+              |>.step (SystemStep.kernelStep (by trivial) hK5))
+              |>.step (SystemStep.kernelStep (by trivial) hK6))
+              |>.step (SystemStep.kernelStep (by trivial) hK7)
+          have hSafe := uringWal_linkedCommit_safety (by decide) (SystemReach.refl witnessSys0)
+            hAlloc hSubRun hReachK hNGWK hReapLC
+          have hInvF : SystemInv false sysF := hSafe.1
           have hClean : (systemToWalState sysF).isCleanForTeardown = true := by
             simp [systemToWalState, UringWalState.isCleanForTeardown, sysF, eng2, CoreEngine.inFlightCount, hRegZ, hEngZ]
           exact ⟨sysF, hInvF, hInvF.noFault, hClean, hRegZ, hEngZ⟩

@@ -79,17 +79,18 @@ def tryOpenDirectPair (path : System.FilePath) (initSize : UInt64)
 
 /-- Reusable Linux `io_uring` WAL handle. -/
 structure LinuxWalHandle where
-  ring            : LinuxRing
-  raw             : RawRegion
-  stateRef        : IO.Ref UringWalState
-  offsetRef       : IO.Ref UInt64
-  allocEndRef     : IO.Ref UInt64
-  fd              : Int32
-  directDsyncFd?  : Option Int32
-  directNoSyncFd? : Option Int32
-  directPad?      : Option DirectPadSpec
-  preallocBytes   : UInt64
-  slotSize        : UInt32
+  private mk ::
+  private ring            : LinuxRing
+  private raw             : RawRegion
+  private stateRef        : IO.Ref UringWalState
+  private offsetRef       : IO.Ref UInt64
+  private allocEndRef     : IO.Ref UInt64
+  private fd              : Int32
+  private directDsyncFd?  : Option Int32
+  private directNoSyncFd? : Option Int32
+  private directPad?      : Option DirectPadSpec
+  private preallocBytes   : UInt64
+  private slotSize        : UInt32
 
 private def cleanupPartial (ring : LinuxRing) (raw : RawRegion)
     (fd? dfd? dnfd? : Option Int32) : IO Unit := do
@@ -97,8 +98,8 @@ private def cleanupPartial (ring : LinuxRing) (raw : RawRegion)
   if let some d := dfd? then try Posix.closeFd d catch _ => pure ()
   if let some fd := fd? then try Posix.closeFd fd catch _ => pure ()
   try ring.unregisterBuffers catch _ => pure ()
-  RawRegion.free raw
   ring.close
+  RawRegion.free raw
 
 private def finishOpen (path : System.FilePath) (ring : LinuxRing) (raw : RawRegion)
     (slotCount slotSize : UInt32) (directPad? : Option DirectPadSpec)
@@ -168,13 +169,16 @@ namespace LinuxWalHandle
 /-- Whether this handle is currently running on the pre-allocated `O_DIRECT | O_DSYNC` fast path. -/
 def isDirectMode (u : LinuxWalHandle) : Bool := u.directDsyncFd?.isSome
 
-/-- Linearly check out `UringWalState` via `IO.Ref.swap` (`RC = 1`), run `f`, and store back. -/
+/-- Linearly check out `UringWalState` via `IO.Ref.swap` (`RC = 1`), run `f`, and always restore
+the returned `UringWalState` before propagating any error (never leaving `emptyDummy`). -/
 @[inline] private def withState {α : Type} (u : LinuxWalHandle)
-    (f : UringWalState → IO (α × UringWalState)) : IO α := do
+    (f : UringWalState → IO (Except IO.Error α × UringWalState)) : IO α := do
   let st ← u.stateRef.swap UringWalState.emptyDummy
   let (res, st') ← f st
   u.stateRef.set st'
-  return res
+  match res with
+  | .ok a => return a
+  | .error e => throw e
 
 private def ensurePrealloc (u : LinuxWalHandle) (dfd : Int32) (writeOff needLen : UInt64) : IO Unit := do
   let allocEnd ← u.allocEndRef.get
@@ -186,9 +190,10 @@ private def ensurePrealloc (u : LinuxWalHandle) (dfd : Int32) (writeOff needLen 
 /-- Standalone full `IORING_OP_FSYNC` (`flags = 0`, data + metadata). -/
 def fsyncAll (u : LinuxWalHandle) : IO Unit := do
   u.withState fun st => do
-    match ← LinuxM.exec u.ring (st.submitAndReapFsyncAll u.fd) with
-    | .ok st' => return ((), st')
-    | .error e => u.stateRef.set st; throw (IO.userError e)
+    let (res, st') ← LinuxM.exec u.ring (st.submitAndReapFsyncAllState u.fd)
+    match res with
+    | .ok () => return (.ok (), st')
+    | .error e => return (.error (IO.userError e), st')
 
 /-- Resynchronize tracked offset from `fstat(2)` after an external oversized fallback write. -/
 def resyncOffset (u : LinuxWalHandle) : IO Unit := do
@@ -216,31 +221,35 @@ def writeChunks (u : LinuxWalHandle) (chunks : Array ByteArray) (sync : Bool)
       let targetFd := if sync then dfd else dnfd
       u.ensurePrealloc targetFd writeOff alignedTotal.toUInt64
       let written ← u.withState fun st0 => do
-        let (slot, st1) ← match st0.allocSlot with
-          | .ok p => pure p
-          | .error e => u.stateRef.set st0; throw (IO.userError e)
-        try
-          copyChunksIntoSlot u.raw slot.index chunks 0 0
-          if padTotal > 0 then
-            let hdr := pad.padHeader padTotal
-            if hdr.size > 0 then
-              RawRegion.writeBytes u.raw slot.index total.toUInt32 hdr
-            if padTotal > hdr.size then
-              RawRegion.zeroBytes u.raw slot.index (total + hdr.size).toUInt32 (padTotal - hdr.size).toUInt32
-        catch e =>
-          let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
-          u.stateRef.set stRel
-          throw e
-        let slotAddr ← RawRegion.slotAddr u.raw slot.index
-        match ← LinuxM.exec u.ring (st1.submitLinkedWrite targetFd slot slotAddr alignedTotal.toUInt32 writeOff false) with
-        | .error e =>
-          let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
-          u.stateRef.set stRel
-          throw (IO.userError e)
-        | .ok (pending, st2) =>
-          match ← LinuxM.exec u.ring (st2.reapLinkedCommit pending) with
-          | .error e => u.stateRef.set st2; throw (IO.userError e)
-          | .ok (w, st3) => return (w, st3)
+        match st0.allocSlot with
+        | .error e => return (.error (IO.userError e), st0)
+        | .ok (slot, st1) =>
+          let copyRes : Except IO.Error Unit ←
+            try
+              copyChunksIntoSlot u.raw slot.index chunks 0 0
+              if padTotal > 0 then
+                let hdr := pad.padHeader padTotal
+                if hdr.size > 0 then
+                  RawRegion.writeBytes u.raw slot.index total.toUInt32 hdr
+                if padTotal > hdr.size then
+                  RawRegion.zeroBytes u.raw slot.index (total + hdr.size).toUInt32 (padTotal - hdr.size).toUInt32
+              pure (.ok ())
+            catch e => pure (.error e)
+          match copyRes with
+          | .error e =>
+            let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
+            return (.error e, stRel)
+          | .ok () =>
+            let slotAddr ← RawRegion.slotAddr u.raw slot.index
+            match ← LinuxM.exec u.ring (st1.submitLinkedWrite targetFd slot slotAddr alignedTotal.toUInt32 writeOff false) with
+            | .error e =>
+              let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
+              return (.error (IO.userError e), stRel)
+            | .ok (pending, st2) =>
+              let (reapRes, st3) ← LinuxM.exec u.ring (st2.reapLinkedCommitState pending)
+              match reapRes with
+              | .error e => return (.error (IO.userError e), st3)
+              | .ok w => return (.ok w, st3)
       u.offsetRef.set (writeOff + written.toUInt64)
       return total
   | _, _, _ => pure ()
@@ -256,25 +265,29 @@ def writeChunks (u : LinuxWalHandle) (chunks : Array ByteArray) (sync : Bool)
 
   -- Buffered linked WRITE_FIXED (IOSQE_IO_LINK) -> FSYNC (FsyncFlags.datasync) path
   let written ← u.withState fun st0 => do
-    let (slot, st1) ← match st0.allocSlot with
-      | .ok p => pure p
-      | .error e => u.stateRef.set st0; throw (IO.userError e)
-    try
-      copyChunksIntoSlot u.raw slot.index chunks 0 0
-    catch e =>
-      let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
-      u.stateRef.set stRel
-      throw e
-    let slotAddr ← RawRegion.slotAddr u.raw slot.index
-    match ← LinuxM.exec u.ring (st1.submitLinkedWrite u.fd slot slotAddr total.toUInt32 writeOff sync) with
-    | .error e =>
-      let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
-      u.stateRef.set stRel
-      throw (IO.userError e)
-    | .ok (pending, st2) =>
-      match ← LinuxM.exec u.ring (st2.reapLinkedCommit pending) with
-      | .error e => u.stateRef.set st2; throw (IO.userError e)
-      | .ok (w, st3) => return (w, st3)
+    match st0.allocSlot with
+    | .error e => return (.error (IO.userError e), st0)
+    | .ok (slot, st1) =>
+      let copyRes : Except IO.Error Unit ←
+        try
+          copyChunksIntoSlot u.raw slot.index chunks 0 0
+          pure (.ok ())
+        catch e => pure (.error e)
+      match copyRes with
+      | .error e =>
+        let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
+        return (.error e, stRel)
+      | .ok () =>
+        let slotAddr ← RawRegion.slotAddr u.raw slot.index
+        match ← LinuxM.exec u.ring (st1.submitLinkedWrite u.fd slot slotAddr total.toUInt32 writeOff sync) with
+        | .error e =>
+          let stRel := match st1.releaseSlot slot with | .ok s => s | .error _ => st1
+          return (.error (IO.userError e), stRel)
+        | .ok (pending, st2) =>
+          let (reapRes, st3) ← LinuxM.exec u.ring (st2.reapLinkedCommitState pending)
+          match reapRes with
+          | .error e => return (.error (IO.userError e), st3)
+          | .ok w => return (.ok w, st3)
   u.offsetRef.set (writeOff + written.toUInt64)
   return written.toNat
 
@@ -299,14 +312,14 @@ def truncate (u : LinuxWalHandle) (len : UInt64) (sync : Bool := true) : IO Unit
   | _, _ => pure ()
   if sync then u.fsyncAll
 
-/-- Release all kernel resources (`IORING_UNREGISTER_BUFFERS`, `munmap`, `close` ring & fds).
-Refuses to unmap `raw` if any DMA slot is still in-flight (`isCleanForTeardown`). -/
+/-- Release all kernel resources (`IORING_UNREGISTER_BUFFERS`, `close` ring before `munmap`
+so the kernel completes all ring teardown prior to unmapping DMA memory, then close fds). -/
 def close (u : LinuxWalHandle) : IO Unit := do
   let st ← u.stateRef.get
   if st.isCleanForTeardown then
     try u.ring.unregisterBuffers catch _ => pure ()
-    RawRegion.free u.raw
   u.ring.close
+  RawRegion.free u.raw
   if let some d := u.directNoSyncFd? then try Posix.closeFd d catch _ => pure ()
   if let some d := u.directDsyncFd? then try Posix.closeFd d catch _ => pure ()
   try Posix.closeFd u.fd catch _ => pure ()

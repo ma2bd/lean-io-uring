@@ -58,7 +58,7 @@ jobs:
              -fno-omit-frame-pointer -I"$LEAN_PREF/include" -c c/uring_shim.c -o /tmp/uring_shim_asan.o
           cc -fsanitize=address,undefined -fno-sanitize-recover=all \
              /tmp/uring_shim_asan.o .lake/build/ir/Main.c.o.export .lake/build/ir/Uring.c.o.export \
-             .lake/build/ir/Uring/*.c.o.export \
+             $(find .lake/build/ir/Uring -name '*.c.o.export') \
              -L"$LEAN_PREF/lib/lean" -Wl,-rpath,"$LEAN_PREF/lib/lean" \
              -lleanshared -lInit_shared -lpthread -lm -ldl -o /tmp/uring_m0_test_asan
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/uring_m0_test_asan

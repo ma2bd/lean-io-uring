@@ -98,7 +98,9 @@ def submitLinkedWrite {m : Type → Type} [Monad m] [RingMem m]
         if sync then
           match ← eng1.submitOp (.fsync fd FsyncFlags.datasync) .fsyncWal none SqeFlags.none with
           | .error e =>
-            let _ ← eng1.flush 1 false
+            -- Do NOT flush `eng1`: `sqTail` has not been published yet, so leaving it
+            -- unpublished allows the caller to cleanly restore `st` and release `slot`
+            -- without stranding an in-flight kernel DMA or unreaped CQE.
             return .error s!"io_uring WAL fsync: {e}"
           | .ok (fTok, eng2) => pure (some fTok, eng2, (2 : UInt32))
         else
@@ -189,6 +191,89 @@ def submitAndReapFsyncAll {m : Type → Type} [Monad m] [RingMem m]
         if comp.cqe.res < 0 then
           return .error s!"io_uring WAL fsyncAll errno={comp.cqe.res}"
         return .ok st'
+
+/-- State-preserving bounded CQE reaping loop: always returns the latest `UringWalState` even
+on `.error` so Layer 4 callers (`Uring.Daemon.LinuxWal`) never restore a stale `cqHead` or
+stale `RegionState` after partial reaping or `-EIO` / short-write failures. -/
+def reapLoopState {m : Type → Type} [Monad m] [RingMem m]
+    (pending : PendingWalCommit) (totalExpected : Nat) :
+    Nat → Nat → UringWalState → Option Int32 → Option Int32 →
+    m (Except String (Option Int32 × Option Int32) × UringWalState)
+  | 0, _, cur, wRes, fRes => return (.ok (wRes, fRes), cur)
+  | fuel + 1, reaped, cur, wRes, fRes => do
+    if reaped ≥ totalExpected then
+      return (.ok (wRes, fRes), cur)
+    let ⟨eng, reg⟩ := cur
+    match ← eng.reapOneLinear with
+    | .error e => return (.error s!"io_uring WAL reapOne error: {e}", { engine := eng, region := reg })
+    | .ok (none, eng') =>
+      let need := (totalExpected - reaped).toUInt32
+      match ← eng'.flush need false with
+      | .error e => return (.error s!"io_uring WAL wait-flush error: {e}", { engine := eng', region := reg })
+      | .ok (_, eng'') => reapLoopState pending totalExpected fuel reaped { engine := eng'', region := reg } wRes fRes
+    | .ok (some comp, eng') =>
+      let cur1 : UringWalState := { engine := eng', region := reg }
+      if comp.token == pending.writeTok then
+        match cur1.region.reclaimFromKernel pending.slot comp.token with
+        | .error e => return (.error s!"io_uring WAL reclaim slot failed: {e}", cur1)
+        | .ok reg1 =>
+          match reg1.release pending.slot with
+          | .error e => return (.error s!"io_uring WAL release slot failed: {e}", { cur1 with region := reg1 })
+          | .ok reg2 =>
+            reapLoopState pending totalExpected fuel (reaped + 1) { cur1 with region := reg2 } (some comp.cqe.res) fRes
+      else if pending.fsyncTok? == some comp.token then
+        reapLoopState pending totalExpected fuel (reaped + 1) cur1 wRes (some comp.cqe.res)
+      else
+        return (.error s!"io_uring WAL unexpected CQE token={comp.token}", cur1)
+
+/-- State-preserving variant of `reapLinkedCommit`: always returns the updated `UringWalState`
+alongside the `Except String UInt32` result so kernel ring cursors and reclaimed DMA slots are
+never rolled back on `-EIO` or short writes. -/
+def reapLinkedCommitState {m : Type → Type} [Monad m] [RingMem m]
+    (st : UringWalState) (pending : PendingWalCommit) :
+    m (Except String UInt32 × UringWalState) := do
+  let totalExpected : Nat := if pending.fsyncTok?.isSome then 2 else 1
+  match ← reapLoopState pending totalExpected 8 0 st none none with
+  | (.error e, cur) => return (.error e, cur)
+  | (.ok (writeRes?, fsyncRes?), cur) =>
+    match writeRes? with
+    | none => return (.error "io_uring WAL missing writeFixed CQE", cur)
+    | some wRes =>
+      if wRes < 0 then
+        return (.error s!"io_uring WAL writeFixed errno={wRes}", cur)
+      if wRes.toUInt32 != pending.expectedBytes then
+        return (.error s!"io_uring WAL short write: {wRes}/{pending.expectedBytes}", cur)
+      match pending.fsyncTok? with
+      | none => return (.ok pending.expectedBytes, cur)
+      | some _ =>
+        match fsyncRes? with
+        | none => return (.error "io_uring WAL missing linked fsync CQE", cur)
+        | some fRes =>
+          if fRes < 0 then
+            return (.error s!"io_uring WAL fsync errno={fRes}", cur)
+          return (.ok pending.expectedBytes, cur)
+
+/-- State-preserving variant of `submitAndReapFsyncAll`: always returns the latest `UringWalState`
+even if `fsync` completes with a negative `errno`. -/
+def submitAndReapFsyncAllState {m : Type → Type} [Monad m] [RingMem m]
+    (st : UringWalState) (fd : Int32) : m (Except String Unit × UringWalState) := do
+  let ⟨eng0, reg0⟩ := st
+  match ← eng0.submitOp (.fsync fd 0) .fsyncWal none SqeFlags.none with
+  | .error e => return (.error s!"io_uring WAL fsyncAll: {e}", { engine := eng0, region := reg0 })
+  | .ok (fTok, eng1) =>
+    match ← eng1.flush 1 false with
+    | .error e => return (.error s!"io_uring WAL enter(fsyncAll): {e}", { engine := eng1, region := reg0 })
+    | .ok (_, eng2) =>
+      match ← eng2.reapOneLinear with
+      | .error e => return (.error s!"io_uring WAL reap(fsyncAll): {e}", { engine := eng2, region := reg0 })
+      | .ok (none, eng3) => return (.error "io_uring WAL missing fsyncAll CQE", { engine := eng3, region := reg0 })
+      | .ok (some comp, eng3) =>
+        let st' : UringWalState := { engine := eng3, region := reg0 }
+        if comp.token != fTok then
+          return (.error s!"io_uring WAL unexpected fsyncAll token={comp.token}", st')
+        if comp.cqe.res < 0 then
+          return (.error s!"io_uring WAL fsyncAll errno={comp.cqe.res}", st')
+        return (.ok (), st')
 
 /-- Zero-size dummy state for linear `IO.Ref.swap` in Layer 4 (`Uring.Daemon.LinuxWal`) so the
 `IO.Ref` never retains a second reference (`RC = 2`) to `engine.table.slots` during mutations. -/

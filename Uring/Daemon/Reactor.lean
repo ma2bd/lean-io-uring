@@ -191,48 +191,56 @@ def takeFitBatch (items : List StagedWalItem) (maxBytes : Nat) :
   go items [] 0
 
 /-- Record a `writeFixed` or `fsync` CQE result for the in-flight batch (handles both FIFO and
-adversarial LIFO CQE arrival order!), returning `(event, updatedPipeline)`. -/
+adversarial LIFO CQE arrival order!), returning `(event, updatedPipeline)`.
+Rejects unrecognized tokens and preserves sticky poisoning fail-closed. -/
 def onWalCqe (wp : WalPipelineState) (tok : UInt64) (res : Int32) :
     WalBatchEvent × WalPipelineState :=
   match wp.inFlight? with
   | none => (.ioFailed 0 s!"unexpected WAL CQE with no in-flight batch (tok={tok})",
-             { wp with poisoned? := some "unexpected WAL CQE with no in-flight batch" })
+             { wp with poisoned? := wp.poisoned?.orElse fun _ => some "unexpected WAL CQE with no in-flight batch" })
   | some b =>
-    let b1 :=
-      if tok == b.writeTok then { b with writeRes? := some res }
-      else if b.fsyncTok? == some tok then { b with fsyncRes? := some res }
-      else b
-    let bothDone : Bool :=
-      b1.writeRes?.isSome && (b1.fsyncTok?.isNone || b1.fsyncRes?.isSome)
-    if !bothDone then
-      (.stillPending, { wp with inFlight? := some b1 })
+    if tok != b.writeTok && b.fsyncTok? != some tok then
+      let msg := s!"WAL batch {b.batchId}: unexpected CQE token={tok}"
+      (.ioFailed b.batchId msg, { wp with poisoned? := wp.poisoned?.orElse fun _ => some msg })
     else
-      match b1.writeRes? with
-      | none =>
-        let msg := s!"WAL batch {b1.batchId}: missing writeFixed CQE"
-        (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
-      | some wRes =>
-        if wRes < 0 then
-          let msg := s!"WAL batch {b1.batchId} writeFixed errno={wRes}"
-          (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
-        else if wRes != b1.expectedBytes.toInt32 then
-          let msg := s!"WAL batch {b1.batchId} short write {wRes}/{b1.expectedBytes}"
-          (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
-        else
-          match b1.fsyncTok? with
+      let b1 :=
+        if tok == b.writeTok then { b with writeRes? := some res }
+        else { b with fsyncRes? := some res }
+      let bothDone : Bool :=
+        b1.writeRes?.isSome && (b1.fsyncTok?.isNone || b1.fsyncRes?.isSome)
+      if !bothDone then
+        (.stillPending, { wp with inFlight? := some b1 })
+      else
+        match wp.poisoned? with
+        | some prevReason =>
+          (.ioFailed b1.batchId prevReason, { wp with inFlight? := none })
+        | none =>
+          match b1.writeRes? with
           | none =>
-            (.committed b1.batchId b1.expectedBytes b1.reqIds, { wp with inFlight? := none })
-          | some _ =>
-            match b1.fsyncRes? with
-            | none =>
-              let msg := s!"WAL batch {b1.batchId}: missing linked fsync CQE"
+            let msg := s!"WAL batch {b1.batchId}: missing writeFixed CQE"
+            (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
+          | some wRes =>
+            if wRes < 0 then
+              let msg := s!"WAL batch {b1.batchId} writeFixed errno={wRes}"
               (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
-            | some fRes =>
-              if fRes < 0 then
-                let msg := s!"WAL batch {b1.batchId} fsync errno={fRes}"
-                (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
-              else
+            else if wRes != b1.expectedBytes.toInt32 then
+              let msg := s!"WAL batch {b1.batchId} short write {wRes}/{b1.expectedBytes}"
+              (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
+            else
+              match b1.fsyncTok? with
+              | none =>
                 (.committed b1.batchId b1.expectedBytes b1.reqIds, { wp with inFlight? := none })
+              | some _ =>
+                match b1.fsyncRes? with
+                | none =>
+                  let msg := s!"WAL batch {b1.batchId}: missing linked fsync CQE"
+                  (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
+                | some fRes =>
+                  if fRes < 0 then
+                    let msg := s!"WAL batch {b1.batchId} fsync errno={fRes}"
+                    (.ioFailed b1.batchId msg, { wp with inFlight? := none, poisoned? := some msg })
+                  else
+                    (.committed b1.batchId b1.expectedBytes b1.reqIds, { wp with inFlight? := none })
 
 end WalPipelineState
 

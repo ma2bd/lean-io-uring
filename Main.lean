@@ -1533,6 +1533,108 @@ def testRegDaemonWalAndReactor : IO Unit := do
     try IO.FS.removeFile rWalPath catch _ => pure ()
   IO.println "[PASS] R17 Uring.Daemon (LinuxWal + unified single-ring LinuxReactor TCP echo & WAL)"
 
+/-- R18: `LinuxReactorDriver` overlapped async WAL group-commit (`enqueueWalFrame` →
+`dispatchStagedWal` → `pollEvent` → `takeWalCompletions`), multi-slice >64 KiB WAL commit,
+and write-heavy >300 KiB client request proving `ConnBackpressure` never deadlocks. -/
+def testRegDaemonAsyncGroupCommitAndBackpressure : IO Unit := do
+  let rWalPath : System.FilePath := "/tmp/lean_uring_r18_reactor_wal.bin"
+  try IO.FS.removeFile rWalPath catch _ => pure ()
+  let padSpec : Uring.Daemon.LinuxWal.DirectPadSpec := {
+    blockSize := 4096
+    padTotal := fun n =>
+      let rem := n % 4096
+      if rem == 0 then 0 else 4096 - rem
+    padHeader := fun total =>
+      let hdr := ByteArray.emptyWithCapacity 4
+      hdr.push 0x50 |>.push 0x41 |>.push ((total >>> 8).toUInt8) |>.push total.toUInt8
+  }
+  -- 1. Transport accumulating a 300 KiB inbound client payload (> 256 KiB highWater!)
+  --    and replying with a tiny 4-byte "ACK!" (previously deadlocked `ConnBackpressure`!)
+  let targetInbound : Nat := 300 * 1024
+  let nextCidRef ← IO.mkRef (1 : UInt64)
+  let recvTotalRef ← IO.mkRef (0 : Nat)
+  let outBufRef ← IO.mkRef ByteArray.empty
+  let evRef ← IO.mkRef (0 : UInt8)
+  let transport : Uring.Daemon.LinuxReactor.SansIoTransport := {
+    onConnOpen := fun _fd => do
+      let cid ← nextCidRef.get
+      nextCidRef.set (cid + 1)
+      return cid
+    onConnFeed := fun _cid bytes => do
+      if !bytes.isEmpty then
+        let tot ← recvTotalRef.modifyGet fun c => (c + bytes.size, c + bytes.size)
+        if tot ≥ targetInbound then
+          outBufRef.set "ACK!".toUTF8
+          evRef.set 1
+    takeConnOut := fun _cid maxBytes => do
+      let cur ← outBufRef.get
+      if cur.isEmpty then return ByteArray.empty
+      let take := min cur.size maxBytes.toNat
+      outBufRef.set (cur.extract take cur.size)
+      return cur.extract 0 take
+    connShouldClose := fun _cid => pure false
+    onConnClose := fun _cid => pure ()
+    popEvent := do
+      let ev ← evRef.get
+      if ev != 0 then evRef.set 0
+      return ev
+  }
+  let drv ← Uring.Daemon.LinuxReactor.openStrict
+    "127.0.0.1" 0 rWalPath (pure transport) (directPad? := some padSpec)
+  try
+    -- 1a. Non-blocking overlapped async WAL group-commit (2 staged frames -> 1 batch)
+    let f1 := "r18-async-frame-1".toUTF8
+    let f2 := "r18-async-frame-2".toUTF8
+    drv.enqueueWalFrame 101 f1
+    drv.enqueueWalFrame 102 f2
+    let some bid ← drv.dispatchStagedWal true
+      | throw (IO.userError "R18 dispatchStagedWal returned none")
+    let mut committedReqs : List UInt64 := []
+    for _ in [:20] do
+      let _ ← drv.pollEvent 20
+      let done ← drv.takeWalCompletions
+      for ev in done do
+        match ev with
+        | .committed b _ reqs =>
+          if b == bid then committedReqs := reqs
+        | .ioFailed _ reason => throw (IO.userError s!"R18 async WAL failed: {reason}")
+        | .stillPending => pure ()
+      if !committedReqs.isEmpty then break
+    if committedReqs != [101, 102] then
+      throw (IO.userError s!"R18 expected async WAL reqs [101, 102], got {committedReqs}")
+
+    -- 1b. Multi-slice >64 KiB WAL commit (130 KiB)
+    let bigWal := ByteArray.mk <| Array.replicate (130 * 1024) 0x5A
+    let nBig ← drv.commitWalChunks #[bigWal] true
+    if nBig != bigWal.size then
+      throw (IO.userError s!"R18 big WAL commit size mismatch: {nBig} vs {bigWal.size}")
+
+    -- 1c. Write-heavy 300 KiB client request (> 256 KiB highWater) + 4B "ACK!" reply
+    let port := drv.boundPort
+    let bigPayload := ByteArray.mk <| Array.replicate targetInbound 0x42
+    let cliTask ← IO.asTask (prio := .dedicated) do
+      Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 16384) do
+        Switch.run fun sw => do
+          let cli ← Socket.connectLoopback sw port
+          cli.sendAll bigPayload
+          let got ← cli.recv 64
+          cli.close
+          return got
+    let mut acked := false
+    for _ in [:120] do
+      let ev ← drv.pollEvent 50
+      if ev == 1 then
+        drv.flushOutbound
+        acked := true
+        break
+    let got ← IO.ofExcept (← IO.wait cliTask)
+    if !acked || String.fromUTF8! got != "ACK!" then
+      throw (IO.userError s!"R18 write-heavy client failed: acked={acked}, got={String.fromUTF8! got}")
+  finally
+    drv.close
+    try IO.FS.removeFile rWalPath catch _ => pure ()
+  IO.println "[PASS] R18 LinuxReactor async group-commit ([101,102]), 130KiB multi-slice WAL, 300KiB write-heavy client"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1611,6 +1713,7 @@ def main : IO UInt32 := do
   testRegDirectUnalignedAndSoak
   testRegDaemonNetworkingHelpers
   testRegDaemonWalAndReactor
+  testRegDaemonAsyncGroupCommitAndBackpressure
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R17 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R18 checks passed ==="
   return 0
