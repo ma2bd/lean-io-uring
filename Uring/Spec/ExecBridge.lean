@@ -123,17 +123,23 @@ structure RingSync {sqG cqG : RingGeometry} (st : RingState) (w : RAWorld sqG cq
 -/
 structure RAExecState (sqG cqG : RingGeometry) where
   /-- Underlying weak-memory Release-Acquire ring world. -/
-  world              : RAWorld sqG cqG
+  world               : RAWorld sqG cqG
   /-- Sticky fault flag set if any `RingMem` call receives a mismatched cursor/slot argument. -/
-  faulted            : Bool := false
+  faulted             : Bool := false
   /-- True iff a `fullFence` (`smp_mb`) has executed since the most recent `storeSqTailRelease`. -/
-  fencedSincePublish : Bool := true
+  fencedSincePublish  : Bool := true
+  /-- Sticky monitor latching `true` if `loadSqFlagsAcquire` ever executes while
+      `fencedSincePublish = false` (detects missing or misordered `SQPOLL` Dekker `smp_mb`). -/
+  flagsLoadedUnfenced : Bool := false
 
 namespace RAExecState
 
 /-- Initial unfaulted, fenced execution state over `RAWorld.init sqG cqG`. -/
 def init (sqG cqG : RingGeometry) : RAExecState sqG cqG :=
-  { world := RAWorld.init sqG cqG, faulted := false, fencedSincePublish := true }
+  { world := RAWorld.init sqG cqG
+    faulted := false
+    fencedSincePublish := true
+    flagsLoadedUnfenced := false }
 
 end RAExecState
 
@@ -172,6 +178,7 @@ instance (sqG cqG : RingGeometry) : RingMem (RAExecM sqG cqG) where
       { s with faulted := true }
   fullFence := modify fun s => { s with fencedSincePublish := true }
   loadSqFlagsAcquire := do
+    modify fun s => { s with flagsLoadedUnfenced := s.flagsLoadedUnfenced || !s.fencedSincePublish }
     let s ← get
     return if s.world.overflow.isEmpty then 0 else SqFlags.cqOverflow
   loadCqTailAcquire := do
@@ -228,6 +235,18 @@ private theorem uint32_ofNat_add_one (n : Nat) :
     slot index (`userSqTail + 1` instead of `userSqTail`) immediately trips `faulted = true`. -/
 theorem raExec_rejects_bad_sqe_slot (sqG cqG : RingGeometry) (sqe : RawSqe) :
     ((RingMem.writeSqe (m := RAExecM sqG cqG) 1 sqe).run (RAExecState.init sqG cqG)).2.faulted = true := by
+  rfl
+
+/-- Sanity check (non-vacuity of `SQPOLL` Dekker fence ordering): issuing `fullFence` *after*
+    `loadSqFlagsAcquire` instead of *between* `storeSqTailRelease` and `loadSqFlagsAcquire`
+    latches `flagsLoadedUnfenced = true` even though `fencedSincePublish = true` at the end. -/
+theorem raExec_detects_unfenced_sq_flags_load (sqG cqG : RingGeometry) :
+    let act : RAExecM sqG cqG UInt32 := do
+      RingMem.storeSqTailRelease 0
+      let fl ← RingMem.loadSqFlagsAcquire
+      RingMem.fullFence
+      return fl
+    (act.run (RAExecState.init sqG cqG)).2.flagsLoadedUnfenced = true := by
   rfl
 
 private theorem raExec_writeSqe_eq {sqG cqG : RingGeometry} (s : RAExecState sqG cqG)
@@ -310,6 +329,7 @@ theorem exec_init_refines (sqG cqG : RingGeometry) :
     RingSync st s'.world ∧
     s'.faulted = false ∧
     s'.fencedSincePublish = true ∧
+    s'.flagsLoadedUnfenced = false ∧
     s'.world.submitted = [] := by
   let w0 := RAWorld.init sqG cqG
   let w1 : RAWorld sqG cqG := {
@@ -324,7 +344,7 @@ theorem exec_init_refines (sqG cqG : RingGeometry) :
   }
   have h1 : RAStep w0 .userLoadSqHead w1 := .userLoadSqHead
   have h2 : RAStep w1 .userLoadCqTail w2 := .userLoadCqTail
-  refine ⟨.step (.step (.refl w0) h1) h2, ?_, rfl, rfl, rfl⟩
+  refine ⟨.step (.step (.refl w0) h1) h2, ?_, rfl, rfl, rfl, rfl⟩
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /--
@@ -332,7 +352,7 @@ theorem exec_init_refines (sqG cqG : RingGeometry) :
   Running the actual executable `RingState.tryPushSqe` from any well-formed synchronized,
   unfaulted state `(st, s)` with a fresh token produces a valid `RAReach s.world s'.world`
   trace, verifies the passed SQE slot index (`s'.faulted = false`), preserves
-  `fencedSincePublish`, and preserves `RingSync`.
+  `fencedSincePublish` and `flagsLoadedUnfenced`, and preserves `RingSync`.
 -/
 theorem exec_tryPushSqe_refines {sqG cqG : RingGeometry}
     {st : RingState} {s : RAExecState sqG cqG} {sqe : RawSqe}
@@ -342,6 +362,7 @@ theorem exec_tryPushSqe_refines {sqG cqG : RingGeometry}
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     s'.fencedSincePublish = s.fencedSincePublish ∧
+    s'.flagsLoadedUnfenced = s.flagsLoadedUnfenced ∧
     match res with
     | none     => RingSync { st with sqHead := UInt32.ofNat s.world.sqHead } s'.world ∧
                   s'.world.userSqTail = s'.world.sqHead + sqG.cap ∧
@@ -384,7 +405,7 @@ theorem exec_tryPushSqe_refines {sqG cqG : RingGeometry}
         simp only [hZero1, ↓reduceIte]
         rfl
       rw [hRun]
-      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, hSync1, hFull, rfl⟩
+      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, rfl, hSync1, hFull, rfl⟩
     · have hSpace1 : w1.userSqTail < w1.userCachedSqHead + sqG.cap := by
         have hNe0 : st1.cachedSqFree ≠ 0 := by intro hE; apply hZero1; simp [hE]
         have := hInv1.sqBounded
@@ -421,7 +442,7 @@ theorem exec_tryPushSqe_refines {sqG cqG : RingGeometry}
                 (some { st1 with sqTail := st1.sqTail + 1 }, x.2)) = _
         rw [raExec_writeSqe_eq s1 sqe hSync1.sqTailEq]
       rw [hRun]
-      exact ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, hSync2, rfl, rfl⟩
+      exact ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, rfl, hSync2, rfl, rfl⟩
   · have hSpace : w.userSqTail < w.userCachedSqHead + sqG.cap := by
       have hNe0 : st.cachedSqFree ≠ 0 := by intro hE; apply hZero; simp [hE]
       dsimp only [w] at hFreeEq hBd ⊢
@@ -453,7 +474,7 @@ theorem exec_tryPushSqe_refines {sqG cqG : RingGeometry}
               (some { st with sqTail := st.sqTail + 1 }, x.2)) = _
       rw [raExec_writeSqe_eq s sqe hSync.sqTailEq]
     rw [hRun]
-    exact ⟨.step (.refl w) hStep, hNoFault, rfl, hSync1, rfl, rfl⟩
+    exact ⟨.step (.refl w) hStep, hNoFault, rfl, rfl, hSync1, rfl, rfl⟩
 
 /--
   **Executable `tryPopCqe` Refinement Theorem (Strict Argument-Checked):**
@@ -470,6 +491,7 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     s'.fencedSincePublish = s.fencedSincePublish ∧
+    s'.flagsLoadedUnfenced = s.flagsLoadedUnfenced ∧
     s'.world.submitted = s.world.submitted ∧
     match res with
     | none            => RingSync { st with cqTail := UInt32.ofNat s.world.cqTail } s'.world ∧
@@ -513,7 +535,7 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
         simp only [hZero1, ↓reduceIte]
         rfl
       rw [hRun]
-      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, rfl, hSync1, hEmpty, rfl, rfl⟩
+      exact ⟨.step (.refl w) hStep1, hNoFault, rfl, rfl, rfl, hSync1, hEmpty, rfl, rfl⟩
     · have hAvail1 : w1.cqHead < w1.userCachedCqTail := by
         have hNe0 : st1.cachedCqReady ≠ 0 := by intro hE; apply hZero1; simp [hE]
         omega
@@ -557,7 +579,7 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
         dsimp only
         rw [raExec_storeCqHead_eq s1 hNextHeadEq]
       rw [hRun]
-      refine ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, rfl, hSync2, ?_, rfl, ?_⟩
+      refine ⟨.step (.step (.refl w) hStep1) hStep2, hNoFault, rfl, rfl, rfl, hSync2, ?_, rfl, ?_⟩
       · dsimp only [st1, w1, w]; rw [hSync.cqHeadEq]
       · dsimp only [s2, st1, w2, w1, w]; rw [hSync.cqHeadEq]
   · have hAvail : w.cqHead < w.userCachedCqTail := by
@@ -598,7 +620,7 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
       dsimp only
       rw [raExec_storeCqHead_eq s hNextHeadEq]
     rw [hRun]
-    refine ⟨.step (.refl w) hStep, hNoFault, rfl, rfl, hSync1, ?_, rfl, ?_⟩
+    refine ⟨.step (.refl w) hStep, hNoFault, rfl, rfl, rfl, hSync1, ?_, rfl, ?_⟩
     · rw [hSync.cqHeadEq]
     · dsimp only [s1, w1, w]; rw [hSync.cqHeadEq]
 
@@ -616,11 +638,14 @@ theorem exec_tryPopCqe_refines {sqG cqG : RingGeometry}
 theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     {st : RingState} {s : RAExecState sqG cqG} (minComplete : UInt32) (sqpoll : Bool)
     (hInv : RAInv s.world) (hSync : RingSync st s.world)
-    (hNoFault : s.faulted = false) (hFenced : sqpoll = true → s.fencedSincePublish = true) :
+    (hNoFault : s.faulted = false)
+    (hFenced : sqpoll = true → s.fencedSincePublish = true)
+    (hNoUnfenced : sqpoll = true → s.flagsLoadedUnfenced = false) :
     let (res, s') := (st.submitAndWait (m := RAExecM sqG cqG) minComplete sqpoll).run s
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     (sqpoll = true → s'.fencedSincePublish = true) ∧
+    (sqpoll = true → s'.flagsLoadedUnfenced = false) ∧
     s'.world.submitted = s.world.submitted ∧
     ∃ n st', res = .ok (n, st') ∧ RingSync st' s'.world ∧
       s'.world.sqPublishedTail = s'.world.userSqTail := by
@@ -634,14 +659,16 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     unfold RingState.pendingSubmit
     rw [hSync.sqTailEq, hSync.sqPublishedTailEq]
     exact liveCount_ofNat_eq sqG hPubLe hPubBd
-  -- Phase 1: publish sqPublishedTail if pendingSubmit > 0 (+ fullFence if sqpoll)
+  -- Phase 1: publish sqPublishedTail if pendingSubmit > 0 (+ fullFence if sqpoll), then loadSqFlagsAcquire
   let w1 : RAWorld sqG cqG :=
     if st.pendingSubmit > 0 then
       { w with sqPublishedTail := w.userSqTail, sqTailReleaseView := w.userSqView }
     else w
   let f1 : Bool :=
     if st.pendingSubmit > 0 then (if sqpoll then true else false) else s.fencedSincePublish
-  let s1 : RAExecState sqG cqG := { s with world := w1, fencedSincePublish := f1 }
+  let u1 : Bool := s.flagsLoadedUnfenced || !f1
+  let s1 : RAExecState sqG cqG :=
+    { s with world := w1, fencedSincePublish := f1, flagsLoadedUnfenced := u1 }
   let st1 : RingState :=
     if st.pendingSubmit > 0 then { st with sqPublishedTail := st.sqTail } else st
   have hReach1 : RAReach w w1 := by
@@ -666,6 +693,9 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
     by_cases hP : st.pendingSubmit > 0
     · simp [f1, hP, hSq]
     · simp [f1, hP, hFenced hSq]
+  have hUnfenced1 : sqpoll = true → u1 = false := by
+    intro hSq
+    simp [u1, hNoUnfenced hSq, hFenced1 hSq]
   have hSubEq1 : w1.submitted = w.submitted := by
     by_cases hP : st.pendingSubmit > 0 <;> simp [w1, hP]
   have hSync1 : RingSync st1 w1 := by
@@ -714,7 +744,7 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
                       pure, StateT.pure, modify, modifyGet, MonadStateOf.modifyGet,
                       StateT.modifyGet, get, getThe, MonadStateOf.get, StateT.get]
           simp only [decide_true, Bool.true_or, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
-          simp only [s3, s1, f1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte, Bool.false_eq_true]; rfl
+          simp only [s3, s1, f1, u1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte, Bool.false_eq_true]; rfl
         · simp only [hP, ↓reduceIte, bind, StateT.bind, StateT.run]
           rw [hPub]
           dsimp only [RingMem.fullFence, RingMem.loadSqFlagsAcquire,
@@ -725,19 +755,19 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
           simp only [↓reduceIte] at hEnter
           rw [hEnter]
           simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
-          simp only [s3, s1, f1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte]; rfl
+          simp only [s3, s1, f1, u1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte]; rfl
       · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
                    RingMem.loadSqFlagsAcquire,
                    RingMem.loadSqHeadAcquire, RingMem.loadCqTailAcquire, RingMem.enter,
-                   modify, modifyGet, MonadStateOf.modifyGet,
+                   modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
                    get, getThe, MonadStateOf.get, StateT.get]
         dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1, w] at hEnter
         simp only [hP, ↓reduceIte] at hEnter
         simp only [hEnter, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ite_self]
-        simp only [s3, s1, f1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte]
+        simp only [s3, s1, f1, u1, st3, st1, w3, w2, w1, w, hP, ↓reduceIte]
         rfl
     rw [hRun]
-    exact ⟨hReach3, hNoFault, hFenced1, hSubEq1, 0, st3, rfl, hSync3, hPubEq1⟩
+    exact ⟨hReach3, hNoFault, hFenced1, hUnfenced1, hSubEq1, 0, st3, rfl, hSync3, hPubEq1⟩
   | false =>
     let w2 : RAWorld sqG cqG := {
       w1 with
@@ -769,19 +799,19 @@ theorem exec_submitAndWait_refines {sqG cqG : RingGeometry}
           simp only [↓reduceIte] at hEnter
           rw [hEnter]
           simp only [Bool.not_false, ↓reduceIte]
-          simp only [s2, s1, f1, st2, st1, w2, w1, w, hP, ↓reduceIte]; rfl
+          simp only [s2, s1, f1, u1, st2, st1, w2, w1, w, hP, ↓reduceIte]; rfl
       · simp only [hP, ↓reduceIte, bind, StateT.bind, pure, StateT.pure, StateT.run,
                    RingMem.loadSqFlagsAcquire,
                    RingMem.loadCqTailAcquire,
-                   modify, modifyGet, MonadStateOf.modifyGet,
+                   modify, modifyGet, MonadStateOf.modifyGet, StateT.modifyGet,
                    get, getThe, MonadStateOf.get, StateT.get]
         dsimp only [needEnter, cqOverflow, needWakeup, sqFlags, w1, w] at hEnter
         simp only [hP, ↓reduceIte] at hEnter
         simp only [hEnter, Bool.not_false, ↓reduceIte]
-        simp only [s2, s1, f1, st2, st1, w2, w1, w, hP, ↓reduceIte]
+        simp only [s2, s1, f1, u1, st2, st1, w2, w1, w, hP, ↓reduceIte]
         rfl
     rw [hRun]
-    exact ⟨hReach2, hNoFault, hFenced1, hSubEq1, 0, st2, rfl, hSync2, hPubEq1⟩
+    exact ⟨hReach2, hNoFault, hFenced1, hUnfenced1, hSubEq1, 0, st2, rfl, hSync2, hPubEq1⟩
 
 /-- Helper: `RingState.submitAndWait` in `RAExecM` never alters kernel-owned cursors or queues. -/
 theorem exec_submitAndWait_preserves_queues {sqG cqG : RingGeometry}
@@ -872,6 +902,7 @@ theorem exec_coreEngine_submitOp_refines {α : Type} {sqG cqG : RingGeometry}
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     s'.fencedSincePublish = s.fencedSincePublish ∧
+    s'.flagsLoadedUnfenced = s.flagsLoadedUnfenced ∧
     RingSync eng'.ring s'.world ∧
     s'.world.userSqTail = s.world.userSqTail + 1 ∧
     eng'.table.inFlight = eng.table.inFlight + 1 ∧
@@ -906,7 +937,7 @@ theorem exec_coreEngine_submitOp_refines {α : Type} {sqG cqG : RingGeometry}
           have hRef := exec_tryPushSqe_refines hInv hSync hNoFault hFreshSqe
           simp only [StateT.run] at hRef
           rw [hPush] at hRef
-          rcases hRef with ⟨hReach, hNF', hFen', hSync', hTail', hSub'⟩
+          rcases hRef with ⟨hReach, hNF', hFen', hUnf', hSync', hTail', hSub'⟩
           have hSubEq : s'.world.submitted = tok :: s.world.submitted := by
             simpa [coreOp_toRawSqe_userData] using hSub'
           have hTFresh'' : TableFreshBound table' s'.world.submitted := by
@@ -922,41 +953,46 @@ theorem exec_coreEngine_submitOp_refines {α : Type} {sqG cqG : RingGeometry}
                 rcases hIns with ⟨_, rfl⟩
                 rfl
               · simp at hIns
-          exact ⟨hReach, hNF', hFen', hSync', hTail', hInf, hTInv', hTFresh'',
+          exact ⟨hReach, hNF', hFen', hUnf', hSync', hTail', hInf, hTInv', hTFresh'',
                  T8b_table_peek_preserves_multishot hIns⟩
 
 /--
   **Coupled `CoreEngine.flush` Refinement Theorem:**
   Running `eng.flush` in `RAExecM` always succeeds without protocol faults, produces a valid
   `RAReach` trace preserving `RingSync`, `TableInv`, `TableFreshBound`, publishes all pending
-  SQEs, and guarantees `s'.fencedSincePublish = true` in `SQPOLL` mode.
+  SQEs, and guarantees both `s'.fencedSincePublish = true` and `s'.flagsLoadedUnfenced = false`
+  in `SQPOLL` mode (proving `fullFence` executed strictly before `loadSqFlagsAcquire`).
 -/
 theorem exec_coreEngine_flush_refines {α : Type} {sqG cqG : RingGeometry}
     {eng : CoreEngine α} {s : RAExecState sqG cqG} (minComplete : UInt32) (sqpoll : Bool)
     (hInv : RAInv s.world) (hSync : RingSync eng.ring s.world)
-    (hNoFault : s.faulted = false) (hFenced : sqpoll = true → s.fencedSincePublish = true) :
+    (hNoFault : s.faulted = false)
+    (hFenced : sqpoll = true → s.fencedSincePublish = true)
+    (hNoUnfenced : sqpoll = true → s.flagsLoadedUnfenced = false) :
     let (res, s') := (eng.flush (m := RAExecM sqG cqG) minComplete sqpoll).run s
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     (sqpoll = true → s'.fencedSincePublish = true) ∧
+    (sqpoll = true → s'.flagsLoadedUnfenced = false) ∧
     s'.world.submitted = s.world.submitted ∧
     ∃ n eng', res = .ok (n, eng') ∧ RingSync eng'.ring s'.world ∧
       s'.world.sqPublishedTail = s'.world.userSqTail ∧ eng'.table = eng.table := by
-  have hRef := exec_submitAndWait_refines minComplete sqpoll hInv hSync hNoFault hFenced
+  have hRef := exec_submitAndWait_refines minComplete sqpoll hInv hSync hNoFault hFenced hNoUnfenced
   simp only [StateT.run] at hRef
   cases hSub : (eng.ring.submitAndWait (m := RAExecM sqG cqG) minComplete sqpoll) s with
   | mk subRes s' =>
     rw [hSub] at hRef
-    rcases hRef with ⟨hReach, hNF', hFen', hSubEq, n, ring', hOk, hSync', hPub⟩
+    rcases hRef with ⟨hReach, hNF', hFen', hUnf', hSubEq, n, ring', hOk, hSync', hPub⟩
     subst hOk
     dsimp only [CoreEngine.flush, bind, StateT.bind, StateT.run, pure, StateT.pure]
     rw [hSub]
-    exact ⟨hReach, hNF', hFen', hSubEq, n, { eng with ring := ring' }, rfl, hSync', hPub, rfl⟩
+    exact ⟨hReach, hNF', hFen', hUnf', hSubEq, n, { eng with ring := ring' }, rfl, hSync', hPub, rfl⟩
 
 /--
   **Coupled `CoreEngine.reapOne` Refinement Theorem (Multishot + 1-Shot):**
   Whenever `eng.reapOne` returns `.ok (some (comp, eng'))` in `RAExecM`:
-    1. Produces a valid `RAReach` trace with `s'.faulted = false` preserving `RingSync` and `fencedSincePublish`.
+    1. Produces a valid `RAReach` trace with `s'.faulted = false` preserving `RingSync`,
+       `fencedSincePublish`, and `flagsLoadedUnfenced`.
     2. `comp.cqe` equals the exact latest kernel-posted CQE at `s.world.cqHead` and `cqHead` advances by 1.
     3. If `comp.cqe.hasMore = true` (`IORING_CQE_F_MORE`), `eng'.table = eng.table` (keeping multishot live).
     4. If `comp.cqe.hasMore = false`, `eng'.table` retired `comp.token`, rejects duplicate/ABA re-completion,
@@ -973,6 +1009,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
     RAReach s.world s'.world ∧
     s'.faulted = false ∧
     s'.fencedSincePublish = s.fencedSincePublish ∧
+    s'.flagsLoadedUnfenced = s.flagsLoadedUnfenced ∧
     RingSync eng'.ring s'.world ∧
     TableInv eng'.table ∧
     TableFreshBound eng'.table s'.world.submitted ∧
@@ -995,7 +1032,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
       cases hRun
     | some p =>
       rcases p with ⟨cqe, ring'⟩
-      rcases hRef with ⟨hReach, hNF', hFen', hSubEq, hSync', hCqeEq, hHeadInc, _⟩
+      rcases hRef with ⟨hReach, hNF', hFen', hUnf', hSubEq, hSync', hCqeEq, hHeadInc, _⟩
       by_cases hMore : cqe.hasMore = true
       · simp only [hMore, ↓reduceIte] at hRun
         cases hPeek : eng.table.peek cqe.userData with
@@ -1005,7 +1042,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
         | ok entry =>
           simp only [hPeek, pure, StateT.pure] at hRun
           cases hRun
-          refine ⟨hReach, hNF', hFen', hSync', hTInv, ?_, hCqeEq, hHeadInc, by simp [hMore]⟩
+          refine ⟨hReach, hNF', hFen', hUnf', hSync', hTInv, ?_, hCqeEq, hHeadInc, by simp [hMore]⟩
           rw [hSubEq]; exact hTFresh
       · simp only [hMore] at hRun
         cases hComp : eng.table.complete cqe.userData with
@@ -1017,7 +1054,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
           simp only [hComp, pure] at hRun
           cases hRun
           obtain ⟨hTInv', hTFresh'⟩ := hTInv.complete_preserves hTFresh hComp hNoGenWrap
-          refine ⟨hReach, hNF', hFen', hSync', hTInv', ?_, hCqeEq, hHeadInc,
+          refine ⟨hReach, hNF', hFen', hUnf', hSync', hTInv', ?_, hCqeEq, hHeadInc,
                   by simp [hMore, T5f_table_complete_rejects_duplicate_or_aba hComp]⟩
           rw [hSubEq]; exact hTFresh'
 

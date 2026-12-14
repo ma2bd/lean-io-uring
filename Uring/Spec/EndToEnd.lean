@@ -146,20 +146,22 @@ inductive SystemReach {α : Type} {sqG cqG : RingGeometry} (sqpoll : Bool) :
 structure SystemInv {α : Type} {sqG cqG : RingGeometry} (sqpoll : Bool)
     (sys : SystemState α sqG cqG) : Prop where
   /-- Underlying weak-memory `RAWorld` is reachable from `RAWorld.init sqG cqG`. -/
-  worldReach   : RAReach (RAWorld.init sqG cqG) sys.exec.world
+  worldReach           : RAReach (RAWorld.init sqG cqG) sys.exec.world
   /-- Zero `RingMem` cursor/slot argument faults have ever occurred. -/
-  noFault      : sys.exec.faulted = false
-  /-- In `SQPOLL` mode, a full store-load fence (`smp_mb`) separates `sq_tail` publication
-      from `sq_flags` inspection. -/
-  sqpollFenced : sqpoll = true → sys.exec.fencedSincePublish = true
+  noFault              : sys.exec.faulted = false
+  /-- In `SQPOLL` mode, a full store-load fence (`smp_mb`) has executed since the last publish. -/
+  sqpollFenced         : sqpoll = true → sys.exec.fencedSincePublish = true
+  /-- In `SQPOLL` mode, `loadSqFlagsAcquire` has NEVER executed after `storeSqTailRelease`
+      without an intervening `fullFence` (`smp_mb`). -/
+  sqpollNoUnfencedLoad : sqpoll = true → sys.exec.flagsLoadedUnfenced = false
   /-- Executable `RingState` cursors match the unbounded ghost cursors of `RAWorld`. -/
-  ringSync     : RingSync sys.engine.ring sys.exec.world
+  ringSync             : RingSync sys.engine.ring sys.exec.world
   /-- Executable `RegionState` free list is duplicate-free and points only to `.free` slots. -/
-  regionInv    : RegionInv sys.region
+  regionInv            : RegionInv sys.region
   /-- Executable `InFlightTable` free list is duplicate-free and points only to empty slots. -/
-  tableInv     : TableInv sys.engine.table
+  tableInv             : TableInv sys.engine.table
   /-- Generational table freshness invariant discharging `tok ∉ submitted` automatically. -/
-  tableFresh   : TableFreshBound sys.engine.table sys.exec.world.submitted
+  tableFresh           : TableFreshBound sys.engine.table sys.exec.world.submitted
 
 /-- Initial coupled system satisfies `SystemInv` whenever `slotCount ≤ UInt32.size`. -/
 theorem SystemInv.init {α : Type} (sqG cqG : RingGeometry) (slotCount : Nat) (slotSize : UInt32)
@@ -173,8 +175,8 @@ theorem SystemInv.init {α : Type} (sqG cqG : RingGeometry) (slotCount : Nat) (s
   | mk st exec' =>
     simp only [StateT.run] at hInit
     rw [hRun] at hInit
-    rcases hInit with ⟨hReach, hSync, hNF, hFen, hSubNil⟩
-    refine ⟨hReach, hNF, fun _ => hFen, hSync, RegionInv.init slotCount slotSize true hSlotBound, ?_, ?_⟩
+    rcases hInit with ⟨hReach, hSync, hNF, hFen, hUnf, hSubNil⟩
+    refine ⟨hReach, hNF, fun _ => hFen, fun _ => hUnf, hSync, RegionInv.init slotCount slotSize true hSlotBound, ?_, ?_⟩
     · dsimp only
       rw [hSync.cqGeometryEq]
       exact TableInv.init cqG.cap hCqCapBound
@@ -189,53 +191,57 @@ theorem SystemStep.preserves_inv {α : Type} {sqG cqG : RingGeometry} {sqpoll : 
     SystemInv sqpoll s₂ := by
   cases hStep with
   | allocBuf hAlloc =>
-    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.ringSync,
-           (hInv.regionInv.alloc hAlloc).1, hInv.tableInv, hInv.tableFresh⟩
+    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.sqpollNoUnfencedLoad,
+           hInv.ringSync, (hInv.regionInv.alloc hAlloc).1, hInv.tableInv, hInv.tableFresh⟩
   | submitOp hRun =>
-    obtain ⟨hR, hNF, hFen, hSync', _, _, hTInv', hTFresh', _⟩ :=
+    obtain ⟨hR, hNF, hFen, hUnf, hSync', _, _, hTInv', hTFresh', _⟩ :=
       exec_coreEngine_submitOp_refines hInv.worldReach.inv hInv.ringSync hInv.noFault
         hInv.tableInv hInv.tableFresh hRun
     exact ⟨hInv.worldReach.trans hR, hNF, fun hSq => hFen.trans (hInv.sqpollFenced hSq),
+           fun hSq => hUnf.trans (hInv.sqpollNoUnfencedLoad hSq),
            hSync', hInv.regionInv, hTInv', hTFresh'⟩
   | submitOpWithBuf hRun hMark =>
-    obtain ⟨hR, hNF, hFen, hSync', _, _, hTInv', hTFresh', _⟩ :=
+    obtain ⟨hR, hNF, hFen, hUnf, hSync', _, _, hTInv', hTFresh', _⟩ :=
       exec_coreEngine_submitOp_refines hInv.worldReach.inv hInv.ringSync hInv.noFault
         hInv.tableInv hInv.tableFresh hRun
     exact ⟨hInv.worldReach.trans hR, hNF, fun hSq => hFen.trans (hInv.sqpollFenced hSq),
+           fun hSq => hUnf.trans (hInv.sqpollNoUnfencedLoad hSq),
            hSync', hInv.regionInv.markInFlight hMark, hTInv', hTFresh'⟩
   | @flush minComplete n eng' exec' hRun =>
     have hRef := exec_coreEngine_flush_refines minComplete sqpoll hInv.worldReach.inv
-      hInv.ringSync hInv.noFault hInv.sqpollFenced
+      hInv.ringSync hInv.noFault hInv.sqpollFenced hInv.sqpollNoUnfencedLoad
     rw [hRun] at hRef
-    rcases hRef with ⟨hR, hNF, hFen, hSubEq, n0, eng0, hOk, hSync', _, hTblEq⟩
+    rcases hRef with ⟨hR, hNF, hFen, hUnf, hSubEq, n0, eng0, hOk, hSync', _, hTblEq⟩
     simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
     rcases hOk with ⟨_, rfl⟩
-    refine ⟨hInv.worldReach.trans hR, hNF, hFen, hSync', hInv.regionInv,
+    refine ⟨hInv.worldReach.trans hR, hNF, hFen, hUnf, hSync', hInv.regionInv,
             hTblEq ▸ hInv.tableInv, ?_⟩
     rw [hTblEq, hSubEq]
     exact hInv.tableFresh
   | reapOne hNoGenWrap hRun =>
-    obtain ⟨hR, hNF, hFen, hSync', hTInv', hTFresh', _, _, _⟩ :=
+    obtain ⟨hR, hNF, hFen, hUnf, hSync', hTInv', hTFresh', _, _, _⟩ :=
       exec_coreEngine_reapOne_refines hInv.worldReach.inv hInv.worldReach.viewBounded
         hInv.ringSync hInv.noFault hInv.tableInv hInv.tableFresh hNoGenWrap hRun
     exact ⟨hInv.worldReach.trans hR, hNF, fun hSq => hFen.trans (hInv.sqpollFenced hSq),
+           fun hSq => hUnf.trans (hInv.sqpollNoUnfencedLoad hSq),
            hSync', hInv.regionInv, hTInv', hTFresh'⟩
   | reapOneWithBuf hNoGenWrap hRun hRec =>
-    obtain ⟨hR, hNF, hFen, hSync', hTInv', hTFresh', _, _, _⟩ :=
+    obtain ⟨hR, hNF, hFen, hUnf, hSync', hTInv', hTFresh', _, _, _⟩ :=
       exec_coreEngine_reapOne_refines hInv.worldReach.inv hInv.worldReach.viewBounded
         hInv.ringSync hInv.noFault hInv.tableInv hInv.tableFresh hNoGenWrap hRun
     exact ⟨hInv.worldReach.trans hR, hNF, fun hSq => hFen.trans (hInv.sqpollFenced hSq),
+           fun hSq => hUnf.trans (hInv.sqpollNoUnfencedLoad hSq),
            hSync', hInv.regionInv.reclaimFromKernel hRec, hTInv', hTFresh'⟩
   | cancelBuf hCancel =>
-    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.ringSync,
-           hInv.regionInv.markCancelling hCancel, hInv.tableInv, hInv.tableFresh⟩
+    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.sqpollNoUnfencedLoad,
+           hInv.ringSync, hInv.regionInv.markCancelling hCancel, hInv.tableInv, hInv.tableFresh⟩
   | releaseBuf hRel =>
-    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.ringSync,
-           hInv.regionInv.release hRel, hInv.tableInv, hInv.tableFresh⟩
+    exact ⟨hInv.worldReach, hInv.noFault, hInv.sqpollFenced, hInv.sqpollNoUnfencedLoad,
+           hInv.ringSync, hInv.regionInv.release hRel, hInv.tableInv, hInv.tableFresh⟩
   | kernelStep hKern hKStep =>
     obtain ⟨hSync', hSubEq⟩ := kernel_step_preserves_user_state hKern hKStep hInv.ringSync
-    refine ⟨.step hInv.worldReach hKStep, hInv.noFault, hInv.sqpollFenced, hSync',
-            hInv.regionInv, hInv.tableInv, ?_⟩
+    refine ⟨.step hInv.worldReach hKStep, hInv.noFault, hInv.sqpollFenced, hInv.sqpollNoUnfencedLoad,
+            hSync', hInv.regionInv, hInv.tableInv, ?_⟩
     rw [hSubEq]
     exact hInv.tableFresh
 
@@ -269,9 +275,9 @@ theorem EndToEnd_system_safety {α : Type} {sqG cqG : RingGeometry}
     {sys : SystemState α sqG cqG}
     (hSlotBound : slotCount ≤ UInt32.size)
     (hReach : SystemReach sqpoll (SystemState.init α sqG cqG slotCount slotSize) sys) :
-    -- 1. Strict RingMem argument checking & SQPOLL Dekker fence
+    -- 1. Strict RingMem argument checking & SQPOLL Dekker fence ordering
     sys.exec.faulted = false ∧
-    (sqpoll = true → sys.exec.fencedSincePublish = true) ∧
+    (sqpoll = true → sys.exec.fencedSincePublish = true ∧ sys.exec.flagsLoadedUnfenced = false) ∧
     -- 2. T1: Boundedness & 32-bit wrap-around safety
     (RingGeometry.liveCount sys.exec.world.concreteSqHead sys.exec.world.concreteSqTail =
        sys.exec.world.sqPublishedTail - sys.exec.world.sqHead ∧
@@ -298,7 +304,7 @@ theorem EndToEnd_system_safety {α : Type} {sqG cqG : RingGeometry}
   have hInv := hReach.inv hSlotBound
   exact ⟨
     hInv.noFault,
-    hInv.sqpollFenced,
+    fun hSq => ⟨hInv.sqpollFenced hSq, hInv.sqpollNoUnfencedLoad hSq⟩,
     T1_bounded_and_wrap_safe hInv.worldReach,
     fun s => T2_disjoint_sq_ownership hInv.worldReach s,
     fun s => T2_disjoint_cq_ownership hInv.worldReach s,

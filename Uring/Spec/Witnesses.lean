@@ -192,11 +192,11 @@ theorem witness_systemReach_sqpoll_roundtrip :
     have hInv2 := (SystemReach.step (.step (.refl sys0) hs1) hs2).inv (by decide)
     -- Step 3: executable flush in SQPOLL mode (emits fullFence!)
     have hFlRef := exec_coreEngine_flush_refines (eng := sys2.engine) (s := sys2.exec) 0 true
-      hInv2.worldReach.inv hInv2.ringSync hInv2.noFault hInv2.sqpollFenced
+      hInv2.worldReach.inv hInv2.ringSync hInv2.noFault hInv2.sqpollFenced hInv2.sqpollNoUnfencedLoad
     cases hFlEq : (sys2.engine.flush (m := RAExecM g g) 0 true).run sys2.exec with
     | mk flRes exec3 =>
       rw [hFlEq] at hFlRef
-      rcases hFlRef with ⟨_, _, _, hSubEq3, n3, eng3, hFlOk, _, hPub3, hTblEq3⟩
+      rcases hFlRef with ⟨_, _, _, _, hSubEq3, n3, eng3, hFlOk, _, hPub3, hTblEq3⟩
       subst hFlOk
       let sys3 : SystemState Unit g g := { sys2 with engine := eng3, exec := exec3 }
       have hs3 : SystemStep true sys2 sys3 := .flush hFlEq
@@ -300,7 +300,7 @@ theorem witness_systemReach_sqpoll_roundtrip :
       cases hPop : (sys7.engine.ring.tryPopCqe (m := RAExecM g g)).run sys7.exec with
       | mk popRes exec8 =>
         rw [hPop] at hPopRef
-        rcases hPopRef with ⟨_, _, _, _, hPopSpec⟩
+        rcases hPopRef with ⟨_, _, _, _, _, hPopSpec⟩
         cases popRes with
         | none =>
           exfalso
@@ -326,7 +326,7 @@ theorem witness_systemReach_sqpoll_roundtrip :
           have hPeekTok : sys7.engine.table.peek tok2 = .ok { op := .nop, bufferSlot := some ⟨0⟩, payload := () } := by
             change eng3.table.peek tok2 = _
             rw [hTblEq3]
-            exact hSubRef.2.2.2.2.2.2.2.2
+            exact hSubRef.2.2.2.2.2.2.2.2.2
           have hCompEx : ∃ entry8 table8, sys7.engine.table.complete tok2 = .ok (entry8, table8) := by
             unfold InFlightTable.peek at hPeekTok
             unfold InFlightTable.complete

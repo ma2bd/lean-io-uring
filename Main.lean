@@ -1153,6 +1153,76 @@ def testRegAsyncRingMinEntries : IO Unit := do
   finally
     ar.shutdown
 
+/-- R8: `Switch.sleepMs 60000` & atomic 2-slot `Switch.submitWithTimeout` cancel promptly on sibling error. -/
+def testRegSwitchSleepAndTimeoutCancel : IO Unit := do
+  let (rfd, wfd) ← Posix.pipe
+  let t0 ← IO.monoMsNow
+  let caught ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 512) do
+    try
+      Switch.run fun sw => do
+        sw.onRelease (do
+          let _ ← UringM.submitOp (.close rfd)
+          let _ ← UringM.submitOp (.close wfd)
+          pure ())
+        sw.fork do
+          sw.sleepMs 60000
+        sw.fork do
+          let _ ← sw.submitWithTimeout (fun _ addr => .read rfd addr 64 0) 60000
+          pure ()
+        sw.sleepMs 15
+        throw (IO.userError "r8-cancel-sleep")
+      return false
+    catch e =>
+      return toString e == "r8-cancel-sleep"
+  let elapsed := (← IO.monoMsNow) - t0
+  if !caught || elapsed ≥ 2000 then
+    throw (IO.userError s!"R8 failed: caught={caught}, elapsed={elapsed}ms")
+  IO.println s!"[PASS] R8 Switch.sleepMs(60s) & Switch.submitWithTimeout cancelled in {elapsed}ms"
+
+/-- R9: `File.readAt` chunks transparently when `len > slotSize` (no silent truncation). -/
+def testRegFileReadAtChunking : IO Unit := do
+  let path := "/tmp/lean_uring_r9_readat.bin"
+  let totalBytes : Nat := 100 * 1024
+  let payload := ByteArray.mk <| (Array.range totalBytes).map fun i => UInt8.ofNat ((i * 7 + 13) % 251)
+  IO.FS.writeBinFile path payload
+  let readBack ← Reactor.run (entries := 32) (bufferSlots := 2) (bufferSize := 4096) do
+    Switch.run fun sw => do
+      let f ← File.openReadAsync sw path
+      f.readAt totalBytes.toUInt32 0
+  try IO.FS.removeFile path catch _ => pure ()
+  if readBack != payload then
+    throw (IO.userError s!"R9 File.readAt mismatch: got {readBack.size}B, expected {payload.size}B")
+  IO.println s!"[PASS] R9 File.readAt multi-slot chunking ({readBack.size}B over 4KiB slots)"
+
+/-- R10: Safe buffer-owning `AsyncRing` (`writeAsync`/`readAsync`/`sleepAsync`/`readSelector`/`sleepSelector`). -/
+def testRegAsyncRingManagedBuffers : IO Unit := do
+  let ar ← AsyncRing.start (entries := 32) (bufferSlots := 4) (bufferSize := 4096)
+  let (rfd, wfd) ← Posix.pipe
+  let msg := "Zero-raw-pointer managed AsyncRing DMA transfer!".toUTF8
+  try
+    let act : Std.Async.Async (ByteArray × Bool) := do
+      let nWritten ← ar.writeAsync wfd msg
+      if nWritten != msg.size then
+        throw (IO.userError s!"R10 short write: {nWritten}")
+      let got ← ar.readAsync rfd 256
+      ar.sleepAsync 10
+      -- Race a blocking managed readSelector (empty pipe) against a managed sleepSelector
+      let readSel ← ar.readSelector rfd 64
+      let sleepSel ← ar.sleepSelector 20
+      let sleepWon ← Std.Async.Selectable.one #[
+        Std.Async.Selectable.case readSel (fun _ => pure false),
+        Std.Async.Selectable.case sleepSel (fun _ => pure true)
+      ]
+      return (got, sleepWon)
+    let (got, sleepWon) ← act.block
+    if got != msg || !sleepWon then
+      throw (IO.userError s!"R10 failed: got={got.size}B, sleepWon={sleepWon}")
+    IO.println s!"[PASS] R10 Managed AsyncRing readAsync/writeAsync/sleepAsync + readSelector cancel ({got.size}B)"
+  finally
+    ar.shutdown
+    try Posix.closeFd rfd catch _ => pure ()
+    try Posix.closeFd wfd catch _ => pure ()
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1213,7 +1283,7 @@ def main : IO UInt32 := do
   testM12Splice
   testM12FilesystemOps
 
-  -- Hardening regression checks (R1–R7)
+  -- Hardening regression checks (R1–R10)
   testRegSqpollBackpressure
   testRegSwitchCancelMultishot
   testRegClosedHandleGuard
@@ -1221,6 +1291,9 @@ def main : IO UInt32 := do
   testRegAsyncRingBackpressureAndSelectCancel
   testRegMultishotSerializationAndIsolation
   testRegAsyncRingMinEntries
+  testRegSwitchSleepAndTimeoutCancel
+  testRegFileReadAtChunking
+  testRegAsyncRingManagedBuffers
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R7 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R10 checks passed ==="
   return 0

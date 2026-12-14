@@ -130,14 +130,26 @@ def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) 
       throw (IO.userError "File.writeFixedAllAt: unexpected 0-byte write")
     written := written + n
 
-/-- High-level positional read returning an exclusive Lean `ByteArray`. -/
+/-- High-level positional read returning up to `len` bytes as an exclusive Lean `ByteArray`
+    (chunks automatically across multiple reads when `len` exceeds the reactor's slot size,
+    stopping early on EOF). -/
 def readAt (f : File) (len : UInt32) (offset : UInt64) : UringM ByteArray :=
   UringM.withSlot fun slot => do
+    f.checkOpen
     let r ← UringM.getReactor
-    let cap ← r.slotSize
-    let req := min len cap
-    let n ← f.readFixedAt slot req offset
-    r.readSlotBytes slot (UInt32.ofNat n)
+    let cap := (← r.slotSize).toNat
+    let target := len.toNat
+    let mut out := ByteArray.emptyWithCapacity target
+    let mut done : Nat := 0
+    while done < target do
+      let req := min cap (target - done)
+      let n ← f.readFixedAt slot (UInt32.ofNat req) (offset + UInt64.ofNat done)
+      if n == 0 then
+        break
+      let chunk ← r.readSlotBytes slot (UInt32.ofNat n)
+      out := out ++ chunk
+      done := done + n
+    return out
 
 /-- High-level positional write from a Lean `ByteArray` (handles chunking if larger than slot size). -/
 def writeAt (f : File) (data : ByteArray) (offset : UInt64) : UringM Unit :=
@@ -352,12 +364,12 @@ end Listener
 structure BufferRing where
   private mk ::
   /-- Backing C `RawBufferRing` mmap and descriptor table. -/
-  raw        : RawBufferRing
+  private raw : RawBufferRing
   /-- Buffer group identifier passed to `IOSQE_BUFFER_SELECT`. -/
-  bgid       : UInt16
+  bgid        : UInt16
   /-- Byte capacity of each buffer entry in the ring. -/
-  bufferSize : UInt32
-  private sw : Switch
+  bufferSize  : UInt32
+  private sw  : Switch
 
 namespace BufferRing
 
@@ -366,9 +378,9 @@ namespace BufferRing
 def create (sw : Switch) (entries : UInt32) (bufferSize : UInt32) (bgid : UInt16 := 0) :
     UringM BufferRing := do
   let r ← UringM.getReactor
-  let raw ← RawBufferRing.create r.ring.raw entries bufferSize bgid
+  let raw ← r.createRawBufferRing entries bufferSize bgid
   let br : BufferRing := ⟨raw, bgid, bufferSize, sw⟩
-  sw.onRelease (do RawBufferRing.destroy r.ring.raw raw)
+  sw.onRelease (do r.destroyRawBufferRing raw)
   return br
 
 /-- Zero-preallocation `IORING_OP_RECV` using `IOSQE_BUFFER_SELECT`: kernel selects a
@@ -533,57 +545,64 @@ private def decodeUInt64LE (bs : ByteArray) (off : Nat) : UInt64 :=
   b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
   (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
 
-/-- Query a file's byte size asynchronously via `IORING_OP_STATX` (zero POSIX `stat` syscalls). -/
-def statxSize (path : String) : UringM UInt64 :=
+private def submitFsChecked (sw? : Option Switch) (op : CoreOp)
+    (slot : Option SlotId) (extraSlots : List SlotId := []) : UringM Int32 :=
+  match sw? with
+  | some sw => sw.submitChecked op slot extraSlots
+  | none    => UringM.submitChecked op slot SqeFlags.none extraSlots
+
+/-- Query a file's byte size asynchronously via `IORING_OP_STATX` (zero POSIX `stat` syscalls).
+    Pass `sw? := some sw` when inside a `Switch` so the op participates in switch cancellation. -/
+def statxSize (path : String) (sw? : Option Switch := none) : UringM UInt64 :=
   UringM.withTwoSlots fun pathSlot statSlot => do
     let r ← UringM.getReactor
     let pathBytes := path.toUTF8.push 0
     r.writeSlotBytes pathSlot pathBytes
     let pathAddr ← r.slotAddr pathSlot
     let statAddr ← r.slotAddr statSlot
-    let _ ← UringM.submitChecked
-      (.statx atFdcwd pathAddr statAddr statxSizeMask 0) (some statSlot) SqeFlags.none [pathSlot]
+    let _ ← submitFsChecked sw?
+      (.statx atFdcwd pathAddr statAddr statxSizeMask 0) (some statSlot) [pathSlot]
     -- `struct statx.stx_size` is at byte offset 40 (verified by `c/abi_check.c`)
     let statBytes ← r.readSlotBytes statSlot 256
     return decodeUInt64LE statBytes 40
 
 /-- Create a directory asynchronously via `IORING_OP_MKDIRAT`. -/
-def mkdir (path : String) (mode : UInt32 := 0o755) : UringM Unit :=
+def mkdir (path : String) (mode : UInt32 := 0o755) (sw? : Option Switch := none) : UringM Unit :=
   UringM.withSlot fun slot => do
     let r ← UringM.getReactor
     r.writeSlotBytes slot (path.toUTF8.push 0)
     let addr ← r.slotAddr slot
-    let _ ← UringM.submitChecked (.mkdirat atFdcwd addr mode) (some slot)
+    let _ ← submitFsChecked sw? (.mkdirat atFdcwd addr mode) (some slot)
     pure ()
 
 /-- Remove a file asynchronously via `IORING_OP_UNLINKAT`. -/
-def unlink (path : String) : UringM Unit :=
+def unlink (path : String) (sw? : Option Switch := none) : UringM Unit :=
   UringM.withSlot fun slot => do
     let r ← UringM.getReactor
     r.writeSlotBytes slot (path.toUTF8.push 0)
     let addr ← r.slotAddr slot
-    let _ ← UringM.submitChecked (.unlinkat atFdcwd addr 0) (some slot)
+    let _ ← submitFsChecked sw? (.unlinkat atFdcwd addr 0) (some slot)
     pure ()
 
 /-- Remove an empty directory asynchronously via `IORING_OP_UNLINKAT` (`AT_REMOVEDIR`). -/
-def rmdir (path : String) : UringM Unit :=
+def rmdir (path : String) (sw? : Option Switch := none) : UringM Unit :=
   UringM.withSlot fun slot => do
     let r ← UringM.getReactor
     r.writeSlotBytes slot (path.toUTF8.push 0)
     let addr ← r.slotAddr slot
-    let _ ← UringM.submitChecked (.unlinkat atFdcwd addr atRemoveDir) (some slot)
+    let _ ← submitFsChecked sw? (.unlinkat atFdcwd addr atRemoveDir) (some slot)
     pure ()
 
 /-- Rename a file or directory asynchronously via `IORING_OP_RENAMEAT`. -/
-def rename (oldPath newPath : String) : UringM Unit :=
+def rename (oldPath newPath : String) (sw? : Option Switch := none) : UringM Unit :=
   UringM.withTwoSlots fun oldSlot newSlot => do
     let r ← UringM.getReactor
     r.writeSlotBytes oldSlot (oldPath.toUTF8.push 0)
     r.writeSlotBytes newSlot (newPath.toUTF8.push 0)
     let oldAddr ← r.slotAddr oldSlot
     let newAddr ← r.slotAddr newSlot
-    let _ ← UringM.submitChecked
-      (.renameat atFdcwd oldAddr atFdcwd newAddr 0) (some oldSlot) SqeFlags.none [newSlot]
+    let _ ← submitFsChecked sw?
+      (.renameat atFdcwd oldAddr atFdcwd newAddr 0) (some oldSlot) [newSlot]
     pure ()
 
 end FS

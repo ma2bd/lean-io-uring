@@ -41,10 +41,11 @@ structure ReactorState where
 
 /-- Handle to the single-domain SPSC reactor running on the current OS thread. -/
 structure Reactor where
+  private mk ::
   /-- Underlying `LinuxRing` owned exclusively by this reactor thread. -/
-  ring   : LinuxRing
+  private ring   : LinuxRing
   /-- Single-threaded mutable reference to `ReactorState` (zero mutexes). -/
-  state  : IO.Ref ReactorState
+  private state  : IO.Ref ReactorState
   /-- True when the ring was opened with `IORING_SETUP_SQPOLL`. -/
   sqpoll : Bool := false
 
@@ -184,6 +185,15 @@ def writeSlotBytes (r : Reactor) (s : SlotId) (data : ByteArray) (offset : UInt3
   | .ok () => pure ()
   | .error e => throw (IO.userError e)
 
+/-- Create and register a provided buffer ring (`IORING_REGISTER_PBUF_RING`) on this reactor's ring. -/
+def createRawBufferRing (r : Reactor) (entries bufferSize : UInt32) (bgid : UInt16) :
+    IO RawBufferRing :=
+  RawBufferRing.create r.ring.raw entries bufferSize bgid
+
+/-- Unregister and unmap a provided buffer ring attached to this reactor's ring. -/
+def destroyRawBufferRing (r : Reactor) (br : RawBufferRing) : IO Unit :=
+  RawBufferRing.destroy r.ring.raw br
+
 /-- Copy `len` bytes out of a `userOwned` pinned slot into an exclusive Lean `ByteArray`. -/
 def readSlotBytes (r : Reactor) (s : SlotId) (len : UInt32) (offset : UInt32 := 0) : IO ByteArray := do
   let st ← r.state.get
@@ -292,7 +302,8 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId
 partial def submitLinkedPair (r : Reactor)
     (op1 : CoreOp) (slot1 : Option SlotId) (flags1 : UInt8)
     (op2 : CoreOp) (slot2 : Option SlotId)
-    (onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit) : IO Unit := do
+    (onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit)
+    (onTokens : UInt64 → UInt64 → IO Unit := fun _ _ => pure ()) : IO Unit := do
   let st ← r.state.get
   let bothSlots : List SlotId := slot1.toList ++ slot2.toList
   -- Pre-validate both slots before pushing op1 so we never leave a dangling IOSQE_IO_LINK
@@ -310,7 +321,7 @@ partial def submitLinkedPair (r : Reactor)
       engine.table.freeList.length < 2 ||
       engine.ring.cachedSqFree < 2 then
     r.state.modify fun s =>
-      { s with engine := engine, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone) }
+      { s with engine := engine, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone onTokens) }
     return
   let cqe1Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
   let cqe2Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
@@ -354,6 +365,7 @@ partial def submitLinkedPair (r : Reactor)
           | some s2 => (p1.markInFlight s2 tok2).toOption.getD p1
           | none    => p1
         { s with engine := eng2, pool := p2 }
+      onTokens tok1 tok2
 
 /-- Issue an `IORING_OP_ASYNC_CANCEL` targeting an in-flight token `tok` (best-effort). -/
 def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
@@ -620,6 +632,8 @@ def sleepMs (ms : UInt64) : UringM Unit :=
   Submit `op` linked atomically (`IOSQE_IO_LINK`) with an `IORING_OP_LINK_TIMEOUT` of `timeoutMs`.
   Returns `(opCqe, timeoutCqe)`. If the deadline expires before `op` finishes, the kernel
   cancels `op` (`opCqe.errno? == some Errno.ecanceled`).
+  Note: If `op` also needs a pinned buffer slot, prefer `UringM.submitWithTimeoutSlot` or
+  `Switch.submitWithTimeout` to allocate both slots atomically and prevent nested `withSlot` deadlock.
 -/
 def submitWithTimeout (op : CoreOp) (opSlot : Option SlotId) (timeoutMs : UInt64)
     (sqeFlags : UInt8 := SqeFlags.none) : UringM (RawCqe × RawCqe) :=
@@ -629,6 +643,22 @@ def submitWithTimeout (op : CoreOp) (opSlot : Option SlotId) (timeoutMs : UInt64
     let tsAddr ← r.slotAddr tsSlot
     ⟨fun r' k =>
       r'.submitLinkedPair op opSlot sqeFlags (.linkTimeout tsAddr 0) (some tsSlot) k⟩
+
+/--
+  Atomically allocate both the operation buffer slot and the `timespec` slot via `withTwoSlots`,
+  construct `buildOp opSlot opAddr`, and submit it linked (`IOSQE_IO_LINK`) with an
+  `IORING_OP_LINK_TIMEOUT` of `timeoutMs`. Deadlock-free even on a 2-slot pool.
+-/
+def submitWithTimeoutSlot (buildOp : SlotId → UInt64 → CoreOp) (timeoutMs : UInt64)
+    (sqeFlags : UInt8 := SqeFlags.none) : UringM (RawCqe × RawCqe) :=
+  withTwoSlots fun opSlot tsSlot => do
+    let r ← getReactor
+    let opAddr ← r.slotAddr opSlot
+    r.writeSlotBytes tsSlot (encodeTimespecLE (timeoutMs * 1000000)) 0
+    let tsAddr ← r.slotAddr tsSlot
+    ⟨fun r' k =>
+      r'.submitLinkedPair (buildOp opSlot opAddr) (some opSlot) sqeFlags
+        (.linkTimeout tsAddr 0) (some tsSlot) k⟩
 
 /-- Get the fixed slot size (bytes) of the reactor's registered buffer pool. -/
 def bufferSlotSize : UringM UInt32 := do
@@ -654,10 +684,11 @@ structure SwitchState where
   is guaranteed to finish/drain and close before `Switch.run` returns—whether normally or via error.
 -/
 structure Switch where
+  private mk ::
   /-- Reactor hosting all fibers and I/O operations attached to this switch. -/
-  reactor : Reactor
+  private reactor : Reactor
   /-- Mutable scope state tracking pending fibers, active tokens, and LIFO cleanups. -/
-  state   : IO.Ref SwitchState
+  private state   : IO.Ref SwitchState
 
 namespace Switch
 
@@ -765,6 +796,53 @@ partial def submitChecked (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotI
     sw.submitChecked op bufferSlot extraSlots
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
+
+/--
+  Cancellation-aware `io_uring` sleep (`IORING_OP_TIMEOUT`) bound to `sw`.
+  If `sw` is cancelled while sleeping (e.g., due to a sibling fiber error), the timer is
+  cancelled immediately via `IORING_OP_ASYNC_CANCEL` instead of waiting for the full duration.
+-/
+def sleepMs (sw : Switch) (ms : UInt64) : UringM Unit :=
+  UringM.withSlot fun slot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes slot (UringM.encodeTimespecLE (ms * 1000000)) 0
+    let tsAddr ← r.slotAddr slot
+    let cqe ← sw.submitOp (.timeout tsAddr 0 0) (some slot)
+    if cqe.errno? == some Errno.etime || cqe.isOk then
+      pure ()
+    else if cqe.errno? == some Errno.ecanceled then
+      throw (IO.userError "Switch.sleepMs cancelled")
+    else
+      throw (IO.userError s!"Switch.sleepMs failed with res={cqe.res}")
+
+/--
+  Atomically allocate `(opSlot, tsSlot)` via `withTwoSlots` and submit `buildOp opSlot opAddr`
+  linked (`IOSQE_IO_LINK`) with an `IORING_OP_LINK_TIMEOUT` of `timeoutMs`, tracking both SQE
+  tokens on `sw` so `Switch.cancelAll` cancels them cleanly on scope abort.
+-/
+def submitWithTimeout (sw : Switch) (buildOp : SlotId → UInt64 → CoreOp) (timeoutMs : UInt64)
+    (sqeFlags : UInt8 := SqeFlags.none) : UringM (RawCqe × RawCqe) :=
+  UringM.withTwoSlots fun opSlot tsSlot => do
+    let r ← UringM.getReactor
+    let opAddr ← r.slotAddr opSlot
+    r.writeSlotBytes tsSlot (UringM.encodeTimespecLE (timeoutMs * 1000000)) 0
+    let tsAddr ← r.slotAddr tsSlot
+    ⟨fun r' k => do
+      let toksRef : IO.Ref (Option (UInt64 × UInt64)) ← IO.mkRef none
+      let onTokens : UInt64 → UInt64 → IO Unit := fun t1 t2 => do
+        toksRef.set (some (t1, t2))
+        let isCancelling ← sw.state.modifyGet fun s =>
+          (s.cancelling, { s with activeTokens := (s.activeTokens.push t1).push t2 })
+        if isCancelling then
+          r'.cancelToken t1
+          r'.cancelToken t2
+      let onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit := fun res => do
+        if let some (t1, t2) ← toksRef.get then
+          sw.state.modify fun s =>
+            { s with activeTokens := s.activeTokens.filter fun t => t != t1 && t != t2 }
+        k res
+      r'.submitLinkedPair (buildOp opSlot opAddr) (some opSlot) sqeFlags
+        (.linkTimeout tsAddr 0) (some tsSlot) onDone onTokens⟩
 
 /--
   Fork a concurrent child fiber attached to `sw`.

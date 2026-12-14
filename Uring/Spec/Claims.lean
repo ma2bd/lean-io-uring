@@ -241,7 +241,7 @@ theorem claim_T12c :
   @T12c_switch_bounded_drain_termination
 
 /-- **Capstone Composition Claim:** End-to-end executable `CoreEngine` + `RegionState` + `RAExecM`
-    safety uniting strict cursor checking, `SQPOLL` Dekker fencing, T1, T2, T4, T5d/g, and T7. -/
+    safety uniting strict cursor checking, `SQPOLL` Dekker fence ordering, T1, T2, T4, T5d/g, and T7. -/
 theorem claim_EndToEnd_system_safety :
     ∀ {α : Type} {sqG cqG : RingGeometry}
       {slotCount : Nat} {slotSize : UInt32} {sqpoll : Bool}
@@ -249,7 +249,7 @@ theorem claim_EndToEnd_system_safety :
       slotCount ≤ UInt32.size →
       SystemReach sqpoll (SystemState.init α sqG cqG slotCount slotSize) sys →
       sys.exec.faulted = false ∧
-      (sqpoll = true → sys.exec.fencedSincePublish = true) ∧
+      (sqpoll = true → sys.exec.fencedSincePublish = true ∧ sys.exec.flagsLoadedUnfenced = false) ∧
       (RingGeometry.liveCount sys.exec.world.concreteSqHead sys.exec.world.concreteSqTail =
          sys.exec.world.sqPublishedTail - sys.exec.world.sqHead ∧
        sys.exec.world.sqPublishedTail - sys.exec.world.sqHead ≤ sqG.cap ∧
@@ -269,6 +269,20 @@ theorem claim_EndToEnd_system_safety :
          rClean.inFlightCount = 0 ∧
          ∀ (i : Nat) (h : i < rClean.states.size), isKernelOwned rClean.states[i] = false) :=
   @EndToEnd_system_safety
+
+/-- **ExecBridge Negative Sanity Checks:** Strict cursor check and `SQPOLL` Dekker fence-order
+    monitor both reject broken instruction sequences (proving neither check is vacuous). -/
+theorem claim_execBridge_neg :
+    (∀ (sqG cqG : RingGeometry) (sqe : RawSqe),
+      ((RingMem.writeSqe (m := RAExecM sqG cqG) 1 sqe).run (RAExecState.init sqG cqG)).2.faulted = true) ∧
+    (∀ (sqG cqG : RingGeometry),
+      let act : RAExecM sqG cqG UInt32 := do
+        RingMem.storeSqTailRelease 0
+        let fl ← RingMem.loadSqFlagsAcquire
+        RingMem.fullFence
+        return fl
+      (act.run (RAExecState.init sqG cqG)).2.flagsLoadedUnfenced = true) :=
+  ⟨raExec_rejects_bad_sqe_slot, raExec_detects_unfenced_sq_flags_load⟩
 
 /-- **Non-Vacuity Witnesses:** All six LTS models admit concrete non-trivial reachable traces. -/
 theorem claim_witnesses :
