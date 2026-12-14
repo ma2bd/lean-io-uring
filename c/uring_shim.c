@@ -69,7 +69,7 @@ static inline int sys_io_uring_register(int fd, unsigned opcode,
 
 typedef struct {
     int ring_fd;
-    bool closed;
+    _Atomic bool closed;
 
     void *sq_ring_ptr;
     size_t sq_ring_sz;
@@ -99,9 +99,12 @@ typedef struct {
 static lean_external_class *g_raw_ring_class = NULL;
 static pthread_once_t g_raw_ring_once = PTHREAD_ONCE_INIT;
 
+static inline bool ring_is_closed(const raw_ring_t *r) {
+    return !r || atomic_load_explicit(&r->closed, memory_order_acquire);
+}
+
 static void raw_ring_unmap_and_close(raw_ring_t *r) {
-    if (!r || r->closed) return;
-    r->closed = true;
+    if (!r || atomic_exchange_explicit(&r->closed, true, memory_order_acq_rel)) return;
     r->sq_head = NULL;
     r->sq_tail = NULL;
     r->sq_flags = NULL;
@@ -180,7 +183,7 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
         return lean_io_result_mk_error(lean_decode_io_error(ENOMEM, NULL));
     }
     r->ring_fd = fd;
-    r->closed = false;
+    atomic_init(&r->closed, false);
     r->features = p.features;
     r->no_sqarray = want_no_sqarray;
 
@@ -280,13 +283,13 @@ LEAN_EXPORT uint8_t lean_uring_no_sqarray(b_lean_obj_arg ring_obj) {
 
 LEAN_EXPORT uint32_t lean_uring_sq_load_head_acquire(b_lean_obj_arg ring_obj) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->sq_head) return 0;
+    if (ring_is_closed(r) || !r->sq_head) return 0;
     return atomic_load_explicit(r->sq_head, memory_order_acquire);
 }
 
 LEAN_EXPORT lean_obj_res lean_uring_sq_store_tail_release(b_lean_obj_arg ring_obj, uint32_t val) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->sq_tail) return lean_box(0);
+    if (ring_is_closed(r) || !r->sq_tail) return lean_box(0);
     atomic_store_explicit(r->sq_tail, val, memory_order_release);
     return lean_box(0);
 }
@@ -301,19 +304,19 @@ LEAN_EXPORT lean_obj_res lean_uring_full_fence(b_lean_obj_arg ring_obj) {
 
 LEAN_EXPORT uint32_t lean_uring_sq_load_flags_acquire(b_lean_obj_arg ring_obj) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->sq_flags) return 0;
+    if (ring_is_closed(r) || !r->sq_flags) return 0;
     return atomic_load_explicit(r->sq_flags, memory_order_acquire);
 }
 
 LEAN_EXPORT uint32_t lean_uring_cq_load_tail_acquire(b_lean_obj_arg ring_obj) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->cq_tail) return 0;
+    if (ring_is_closed(r) || !r->cq_tail) return 0;
     return atomic_load_explicit(r->cq_tail, memory_order_acquire);
 }
 
 LEAN_EXPORT lean_obj_res lean_uring_cq_store_head_release(b_lean_obj_arg ring_obj, uint32_t val) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->cq_head) return lean_box(0);
+    if (ring_is_closed(r) || !r->cq_head) return lean_box(0);
     atomic_store_explicit(r->cq_head, val, memory_order_release);
     return lean_box(0);
 }
@@ -334,7 +337,7 @@ LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     uint32_t file_index
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->sqes) return lean_box(0);
+    if (ring_is_closed(r) || !r->sqes) return lean_box(0);
     struct io_uring_sqe *sqe = &r->sqes[slot_idx & r->sq_mask];
     memset(sqe, 0, sizeof(*sqe));
     sqe->opcode     = opcode;
@@ -353,19 +356,19 @@ LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
 
 LEAN_EXPORT uint64_t lean_uring_cqe_user_data(b_lean_obj_arg ring_obj, uint32_t slot_idx) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->cqes) return 0;
+    if (ring_is_closed(r) || !r->cqes) return 0;
     return r->cqes[slot_idx & r->cq_mask].user_data;
 }
 
 LEAN_EXPORT uint32_t lean_uring_cqe_res_bits(b_lean_obj_arg ring_obj, uint32_t slot_idx) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->cqes) return 0;
+    if (ring_is_closed(r) || !r->cqes) return 0;
     return (uint32_t)r->cqes[slot_idx & r->cq_mask].res;
 }
 
 LEAN_EXPORT uint32_t lean_uring_cqe_flags(b_lean_obj_arg ring_obj, uint32_t slot_idx) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || !r->cqes) return 0;
+    if (ring_is_closed(r) || !r->cqes) return 0;
     return r->cqes[slot_idx & r->cq_mask].flags;
 }
 
@@ -376,7 +379,7 @@ LEAN_EXPORT lean_obj_res lean_uring_enter(
     uint32_t flags
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed) {
+    if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     int ret;
@@ -518,7 +521,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_buffers(
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
     raw_region_t *reg = unbox_region(reg_obj);
-    if (r->closed || reg->freed) {
+    if (ring_is_closed(r) || reg->freed) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     struct iovec *iovs = (struct iovec *)calloc(reg->slot_count, sizeof(struct iovec));
@@ -540,7 +543,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_buffers(
 
 LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg ring_obj) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed) {
+    if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
@@ -557,7 +560,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_files(
     b_lean_obj_arg fd_arr_obj
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed) {
+    if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     size_t n = lean_array_size(fd_arr_obj);
@@ -582,7 +585,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_files(
 
 LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg ring_obj) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed) {
+    if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_FILES, NULL, 0);
@@ -600,7 +603,7 @@ LEAN_EXPORT lean_obj_res lean_uring_register_file_alloc_range(
     uint32_t len
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed) {
+    if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
     struct io_uring_file_index_range range;
@@ -637,7 +640,7 @@ static lean_external_class *g_raw_buf_ring_class = NULL;
 static pthread_once_t g_raw_buf_ring_once = PTHREAD_ONCE_INIT;
 
 static void raw_buf_ring_unregister(raw_ring_t *r, raw_buf_ring_t *b) {
-    if (!b || b->freed || !r || r->closed) return;
+    if (!b || b->freed || ring_is_closed(r)) return;
     struct io_uring_buf_reg unreg;
     memset(&unreg, 0, sizeof(unreg));
     unreg.bgid = b->bgid;
@@ -699,7 +702,7 @@ LEAN_EXPORT lean_obj_res lean_uring_buf_ring_create(
     uint16_t bgid
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (r->closed || entries == 0 || (entries & (entries - 1)) != 0 || entries > 32768 ||
+    if (ring_is_closed(r) || entries == 0 || (entries & (entries - 1)) != 0 || entries > 32768 ||
         buf_size == 0 || (size_t)entries > SIZE_MAX / (size_t)buf_size) {
         return lean_io_result_mk_error(lean_decode_io_error(EINVAL, NULL));
     }

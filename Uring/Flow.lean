@@ -335,11 +335,9 @@ def acceptMultishot (l : Listener) (clientSw : Switch) (maxConns : Nat := 0)
             completeOnce (.ok ())
           else
             completeOnce (.error (IO.userError s!"acceptMultishot failed with res={cqe.res}"))
-    try
-      let tok ← l.sw.submitMultishot (.accept l.fd 0 AcceptFlags.multishot.toUInt16) onEvent
-      tokRef.set (some tok)
-    catch e =>
-      completeOnce (.error e)⟩
+    l.sw.submitMultishotCont (.accept l.fd 0 AcceptFlags.multishot.toUInt16) onEvent fun
+      | .ok tok  => tokRef.set (some tok)
+      | .error e => completeOnce (.error e)⟩
 
 /-- Explicitly close the listener asynchronously via `IORING_OP_CLOSE` (idempotent). -/
 def close (l : Listener) : UringM Unit := do
@@ -393,78 +391,136 @@ def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
     RawBufferRing.recycle br.raw bid
     return bs
 
+private structure MultishotStreamState where
+  queue       : Array (UringM Unit) := #[]
+  running     : Bool := false
+  streamEnded : Bool := false
+  streamErr   : Option IO.Error := none
+  tok         : Option UInt64 := none
+
+private def runMultishotStream (br : BufferRing) (sock : Socket)
+    (handleCqe : RawCqe → IO (Except IO.Error (Option (UringM Unit)))) : UringM Unit := do
+  sock.checkOpen
+  ⟨fun r k => do
+    let stateRef : IO.Ref MultishotStreamState ← IO.mkRef {}
+    let finishedRef ← IO.mkRef false
+    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+      let first ← finishedRef.modifyGet fun d => (!d, true)
+      if first then k res
+    let pumpRef : IO.Ref (IO Unit) ← IO.mkRef (pure ())
+    let pump : IO Unit := do
+      let step ← stateRef.modifyGet fun s =>
+        if s.running then
+          (Sum.inl none, s)
+        else
+          match s.streamErr with
+          | some e =>
+            if s.streamEnded then
+              (Sum.inl (some (.error e)), { s with queue := #[] })
+            else
+              (Sum.inl none, { s with queue := #[] })
+          | none =>
+            match s.queue[0]? with
+            | some act =>
+              let rest := s.queue.extract 1 s.queue.size
+              (Sum.inr act, { s with queue := rest, running := true })
+            | none =>
+              if s.streamEnded then
+                (Sum.inl (some (.ok ())), s)
+              else
+                (Sum.inl none, s)
+      match step with
+      | .inl none => pure ()
+      | .inl (some res) => completeOnce res
+      | .inr act =>
+        act.runCont r fun res => do
+          let cancelTok? ← stateRef.modifyGet fun s =>
+            match res with
+            | .ok () => (none, { s with running := false })
+            | .error e =>
+              let err' := s.streamErr.orElse fun _ => some e
+              (s.tok, { s with running := false, queue := #[], streamErr := err' })
+          if let some tok := cancelTok? then
+            r.cancelToken tok
+          let nextPump ← pumpRef.get
+          r.enqueueReady nextPump
+    pumpRef.set pump
+    let onEvent : RawCqe → IO Unit := fun cqe => do
+      let extracted ← handleCqe cqe
+      let cancelTok? ← stateRef.modifyGet fun s =>
+        let ended' := s.streamEnded || !cqe.hasMore
+        match extracted with
+        | .error e =>
+          let err' := s.streamErr.orElse fun _ => some e
+          let tokToCancel := if !ended' then s.tok else none
+          (tokToCancel, { s with streamEnded := ended', streamErr := err', queue := #[] })
+        | .ok none =>
+          (none, { s with streamEnded := ended' })
+        | .ok (some act) =>
+          if s.streamErr.isSome then
+            (none, { s with streamEnded := ended' })
+          else
+            (none, { s with streamEnded := ended', queue := s.queue.push act })
+      if let some tok := cancelTok? then
+        r.cancelToken tok
+      pump
+    br.sw.submitMultishotCont (.recvMultishot sock.fd br.bgid 0) onEvent fun
+      | .error e => completeOnce (.error e)
+      | .ok tok => do
+        let needCancel ← stateRef.modifyGet fun s =>
+          (s.streamErr.isSome && !s.streamEnded, { s with tok := some tok })
+        if needCancel then
+          r.cancelToken tok⟩
+
 /--
   Arm a single multishot `IORING_OP_RECV` (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`)
   streaming incoming chunks from `sock` via provided buffer ring `br` with zero per-request
-  SQE submission. Recycles each kernel-selected buffer ID immediately and invokes `onChunk`
-  for every non-empty packet. Tracked on `br.sw` for automatic cancellation on sibling error.
+  SQE submission. Recycles each kernel-selected buffer ID immediately and executes `onChunk`
+  strictly sequentially in FIFO order (draining all pending callbacks before returning on EOF).
+  If `onChunk` throws, cancels only this socket's multishot recv and propagates the error to
+  the caller without aborting unrelated fibers sharing `br.sw`.
 -/
 def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → UringM Unit) :
-    UringM Unit := do
-  sock.checkOpen
-  ⟨fun r k => do
-    let finishedRef ← IO.mkRef false
-    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
-      let first ← finishedRef.modifyGet fun d => (!d, true)
-      if first then k res
-    let onEvent : RawCqe → IO Unit := fun cqe => do
-      if cqe.isOk then
-        let n := cqe.res.toNatClampNeg
-        if n == 0 then
-          if let some bid := cqe.bufferId? then
-            RawBufferRing.recycle br.raw bid
-          if !cqe.hasMore then completeOnce (.ok ())
-        else
-          match cqe.bufferId? with
-          | some bid =>
-            let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
-            RawBufferRing.recycle br.raw bid
-            (onChunk bs).runCont r fun
-              | .ok ()   => pure ()
-              | .error e => br.sw.recordError e
-            if !cqe.hasMore then completeOnce (.ok ())
-          | none =>
-            if !cqe.hasMore then
-              completeOnce (.error (IO.userError "BufferRing.recvMultishot: missing IORING_CQE_F_BUFFER"))
-      else
+    UringM Unit :=
+  runMultishotStream br sock fun cqe => do
+    if cqe.isOk then
+      let n := cqe.res.toNatClampNeg
+      if n == 0 then
         if let some bid := cqe.bufferId? then
           RawBufferRing.recycle br.raw bid
-        if !cqe.hasMore then
-          completeOnce (.ok ())
-    try
-      let _ ← br.sw.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
-    catch e =>
-      completeOnce (.error e)⟩
+        return .ok none
+      else
+        match cqe.bufferId? with
+        | some bid =>
+          let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
+          RawBufferRing.recycle br.raw bid
+          return .ok (some (onChunk bs))
+        | none =>
+          return .error (IO.userError "BufferRing.recvMultishot: missing IORING_CQE_F_BUFFER")
+    else
+      if let some bid := cqe.bufferId? then
+        RawBufferRing.recycle br.raw bid
+      return .ok none
 
 /--
   Zero-copy multishot `IORING_OP_RECV` variant: recycles each kernel-selected buffer ID
-  immediately and invokes `onBytes n` with the received byte count without copying the
-  payload into Lean's heap. Tracked on `br.sw` for automatic cancellation on sibling error.
+  immediately and executes `onBytes n` strictly sequentially in FIFO order without copying the
+  payload into Lean's heap. Drains in-flight callbacks before returning and isolates callback
+  errors to this connection rather than aborting `br.sw`.
 -/
 def recvMultishotCount (br : BufferRing) (sock : Socket) (onBytes : Nat → UringM Unit) :
-    UringM Unit := do
-  sock.checkOpen
-  ⟨fun r k => do
-    let finishedRef ← IO.mkRef false
-    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
-      let first ← finishedRef.modifyGet fun d => (!d, true)
-      if first then k res
-    let onEvent : RawCqe → IO Unit := fun cqe => do
-      if let some bid := cqe.bufferId? then
-        RawBufferRing.recycle br.raw bid
-      if cqe.isOk then
-        let n := cqe.res.toNatClampNeg
-        if n > 0 then
-          (onBytes n).runCont r fun
-            | .ok ()   => pure ()
-            | .error e => br.sw.recordError e
-        if !cqe.hasMore then completeOnce (.ok ())
+    UringM Unit :=
+  runMultishotStream br sock fun cqe => do
+    if let some bid := cqe.bufferId? then
+      RawBufferRing.recycle br.raw bid
+    if cqe.isOk then
+      let n := cqe.res.toNatClampNeg
+      if n > 0 then
+        return .ok (some (onBytes n))
       else
-        if !cqe.hasMore then completeOnce (.ok ())
-    try
-      let _ ← br.sw.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
-    catch e =>
-      completeOnce (.error e)⟩
+        return .ok none
+    else
+      return .ok none
 
 end BufferRing
 
@@ -608,6 +664,8 @@ def copy [Source σ] [Sink τ] (src : σ) (dst : τ) : UringM UInt64 :=
   in parallel in batched `io_uring_enter` calls.
 -/
 def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
+  src.checkOpen
+  dst.checkOpen
   let totalSize ← src.size
   dst.truncate totalSize
   if totalSize == 0 then return 0
@@ -630,7 +688,7 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
             | none => active := false
             | some (pos, want64) =>
               let want := want64.toUInt32
-              -- Handle potential short reads within the chunk
+              -- Handle potential short reads within the chunk (bound to inner `sw`)
               let mut got : UInt32 := 0
               let r ← UringM.getReactor
               let baseAddr ← r.slotAddr slot
@@ -643,7 +701,17 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
                 if n == 0 then
                   throw (IO.userError s!"copyFileParallel: unexpected EOF at offset {pos + got.toUInt64}")
                 got := got + n
-              dst.writeFixedAllAt slot want pos
+              -- Submit writes on inner `sw` as well so sibling errors cancel in-flight writes too
+              let mut written : UInt32 := 0
+              while written < want do
+                let rem := want - written
+                let res ← sw.submitChecked
+                  (.writeFixed dst.fd slot.toBufferIndex (baseAddr + written.toUInt64) rem (pos + written.toUInt64))
+                  (some slot)
+                let n := res.toNatClampNeg.toUInt32
+                if n == 0 then
+                  throw (IO.userError "copyFileParallel: unexpected 0-byte write")
+                written := written + n
   return totalSize
 
 end Flow

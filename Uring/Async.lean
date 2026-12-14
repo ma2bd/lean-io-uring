@@ -58,29 +58,52 @@ private def canceledCqe : RawCqe :=
 
 /-- Start a dedicated SPSC `io_uring` reactor thread bridged via `eventfd`. -/
 def start (entries : UInt32 := 64) : IO AsyncRing := do
+  -- Guarantee at least 4 SQ entries (≥ 8 CQ entries) so wakeup + cancel slots never starve user ops.
+  let ringEntries : UInt32 := if entries < 4 then 4 else entries
   let wakeFd ← Posix.eventfdCreate
   let inbox ← Std.Mutex.new ({} : AsyncInbox)
 
   let loopTask ← IO.asTask (prio := .dedicated) do
     let ring ← try
-      LinuxRing.openRing entries
+      LinuxRing.openRing ringEntries
     catch e =>
+      let stranded ← inbox.atomically do
+        let s ← get
+        set { s with shutdown := true, reqs := #[] }
+        return s.reqs
+      for req in stranded do
+        req.promise.resolve (.error e)
       try Posix.closeFd wakeFd catch _ => pure ()
       throw e
     let wakePoolInit ← try
       RegionPool.create 1 64
     catch e =>
+      let stranded ← inbox.atomically do
+        let s ← get
+        set { s with shutdown := true, reqs := #[] }
+        return s.reqs
+      for req in stranded do
+        req.promise.resolve (.error e)
       ring.close
       try Posix.closeFd wakeFd catch _ => pure ()
       throw e
     let some (wakeSlot, wakePool1) := wakePoolInit.alloc
       | do
+        let err := IO.userError "AsyncRing: failed to allocate eventfd slot"
+        let stranded ← inbox.atomically do
+          let s ← get
+          set { s with shutdown := true, reqs := #[] }
+          return s.reqs
+        for req in stranded do
+          req.promise.resolve (.error err)
         wakePoolInit.destroy
         ring.close
         try Posix.closeFd wakeFd catch _ => pure ()
-        throw (IO.userError "AsyncRing: failed to allocate eventfd slot")
+        throw err
     let mut wakePool := wakePool1
     let wakeAddr ← wakePool.slotAddr wakeSlot
+    let pendingRef : IO.Ref (Array AsyncReq) ← IO.mkRef #[]
+    let activeRef : IO.Ref (Array (UInt64 × UInt64 × IO.Promise (Except IO.Error RawCqe))) ← IO.mkRef #[]
 
     try
       let mut eng ← LinuxM.exec ring (CoreEngine.init (α := EntryKind))
@@ -91,11 +114,9 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
       let mut shuttingDown := false
       let mut cancelOnClose := false
       let mut cancelIssuedOnClose := false
-      let mut pendingReqs : Array AsyncReq := #[]
-      let mut activeById : Array (UInt64 × UInt64) := #[]
       let mut pendingCancels : Array UInt64 := #[]
 
-      while !shuttingDown || !pendingReqs.isEmpty || !pendingCancels.isEmpty || eng.inFlightCount > 0 do
+      while !shuttingDown || !(← pendingRef.get).isEmpty || !pendingCancels.isEmpty || eng.inFlightCount > 0 do
         -- 1. Arm persistent eventfd read so we wake immediately on cross-thread submits/cancels
         if !shuttingDown && !wakeArmed && eng.inFlightCount < eng.ring.cqGeometry.cap then
           if eng.ring.cachedSqFree == 0 then
@@ -118,6 +139,8 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
           return (s.reqs, s.cancelIds, s.shutdown, s.cancelOnClose)
         if reqShutdown then shuttingDown := true
         if reqCancelOnClose then cancelOnClose := true
+        let mut pendingReqs ← pendingRef.get
+        let mut activeById ← activeRef.get
         if !batch.isEmpty then
           pendingReqs := pendingReqs ++ batch
 
@@ -133,7 +156,7 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
               kept := kept.push r
           pendingReqs := kept
           if !foundPending then
-            for (rid, tok) in activeById do
+            for (rid, tok, _) in activeById do
               if rid == cid && !pendingCancels.contains tok then
                 pendingCancels := pendingCancels.push tok
 
@@ -143,7 +166,7 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
           for r in pendingReqs do
             r.promise.resolve (.ok canceledCqe)
           pendingReqs := #[]
-          for (_, tok) in activeById do
+          for (_, tok, _) in activeById do
             if !pendingCancels.contains tok then
               pendingCancels := pendingCancels.push tok
 
@@ -183,12 +206,14 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
           match ← LinuxM.exec ring (eng.submitOp req.op (.userReq req.reqId req.promise)) with
           | .ok (tok, eng') =>
             eng := eng'
-            activeById := activeById.push (req.reqId, tok)
+            activeById := activeById.push (req.reqId, tok, req.promise)
           | .error e =>
             req.promise.resolve (.error (IO.userError e))
           submittedIdx := submittedIdx + 1
         if submittedIdx > 0 then
           pendingReqs := pendingReqs.extract submittedIdx pendingReqs.size
+        pendingRef.set pendingReqs
+        activeRef.set activeById
 
         -- 5. If shutting down and only wakeup is left, signal eventfd so the read drains cleanly
         if shuttingDown && wakeArmed && pendingReqs.isEmpty && pendingCancels.isEmpty &&
@@ -213,9 +238,23 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
                   wakeArmed := false
                 | .cancelNoop => pure ()
                 | .userReq rid prom =>
-                  activeById := activeById.filter (·.1 != rid)
+                  if !c.cqe.hasMore then
+                    activeById := activeById.filter (·.1 != rid)
                   prom.resolve (.ok c.cqe)
+              activeRef.set activeById
     finally
+      -- Mark inbox shut down and resolve any stranded promises so callers never hang on loop error
+      let stopErr := IO.userError "AsyncRing reactor stopped"
+      let strandedInbox ← inbox.atomically do
+        let s ← get
+        set { s with shutdown := true, reqs := #[], cancelIds := #[] }
+        return s.reqs
+      for req in strandedInbox do
+        req.promise.resolve (.error stopErr)
+      for req in (← pendingRef.get) do
+        req.promise.resolve (.error stopErr)
+      for (_, _, prom) in (← activeRef.get) do
+        prom.resolve (.error stopErr)
       if let .ok p' := wakePool.release wakeSlot then
         p'.destroy
       ring.close

@@ -44,6 +44,10 @@ jobs:
         with:
           build-args: Uring UringSpec uring_m0_test urcp http_echo http_echo_libuv
 
+      - name: Verify non-Linux C FFI stub compiles cleanly
+        run: |
+          cc -U__linux__ -Wall -Wextra -Werror -std=c11 -I"$(lean --print-prefix)/include" -fsyntax-only c/uring_shim.c
+
       - name: Run simulator and Linux io_uring test suite
         run: lake test
 

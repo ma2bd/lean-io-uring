@@ -1087,6 +1087,72 @@ def testRegAsyncRingBackpressureAndSelectCancel : IO Unit := do
     try Posix.closeFd rfd catch _ => pure ()
     try Posix.closeFd wfd catch _ => pure ()
 
+/-- R6: `BufferRing.recvMultishot` serializes callbacks (shared `withSlot` safe) & isolates per-client errors. -/
+def testRegMultishotSerializationAndIsolation : IO Unit := do
+  let client1CaughtRef ← IO.mkRef false
+  let client2EchoBytesRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 64) (bufferSlots := 8) (bufferSize := 1024) do
+    Switch.run fun sw => do
+      let br ← BufferRing.create sw 16 256 12
+      let listener ← Listener.bindLoopback sw 0 16
+      -- Server accepts 2 clients on the shared server `Switch` & `BufferRing`
+      sw.fork do
+        let s1 ← listener.accept sw
+        sw.fork do
+          try
+            br.recvMultishot s1 fun _ => do
+              throw (IO.userError "r6-client1-callback-error")
+          catch e =>
+            if toString e == "r6-client1-callback-error" then
+              client1CaughtRef.set true
+          s1.close
+        let s2 ← listener.accept sw
+        sw.fork do
+          -- Reuses ONE shared slot across all pipelined chunks; must not race or close early!
+          UringM.withSlot fun slot => do
+            let r ← UringM.getReactor
+            br.recvMultishot s2 fun chunk => do
+              r.writeSlotBytes slot chunk 0
+              s2.sendSlotAll slot chunk.size.toUInt32
+          s2.close
+      -- Client 1 triggers an isolated error on server handler 1
+      let c1 ← Socket.connectLoopback sw listener.port
+      c1.sendAll "boom".toUTF8
+      -- Client 2 connects AFTER Client 1 and pipelines 4 rapid chunks; server Switch must still be healthy!
+      let c2 ← Socket.connectLoopback sw listener.port
+      let payload := "chunk-0123456789|".toUTF8
+      for _ in [:4] do
+        c2.sendAll payload
+      let mut got : Nat := 0
+      while got < payload.size * 4 do
+        let reply ← c2.recv 512
+        if reply.isEmpty then break
+        got := got + reply.size
+      client2EchoBytesRef.set got
+      c2.close
+      c1.close
+  let c1Caught ← client1CaughtRef.get
+  let c2Bytes ← client2EchoBytesRef.get
+  if !c1Caught || c2Bytes != 68 then
+    throw (IO.userError s!"R6 failed: c1Caught={c1Caught}, c2Bytes={c2Bytes} (expected 68)")
+  IO.println s!"[PASS] R6 BufferRing.recvMultishot callback serialization & per-client error isolation ({c2Bytes}B)"
+
+/-- R7: `AsyncRing.start 1` clamps ring entries safely so wakeup + cancel slots never livelock. -/
+def testRegAsyncRingMinEntries : IO Unit := do
+  let ar ← AsyncRing.start 1
+  try
+    let act : Std.Async.Async Nat := do
+      let ops : Array (Std.Async.Async Int32) :=
+        (Array.range 32).map fun _ => ar.submitCheckedAsync .nop
+      let results ← Std.Async.Async.concurrentlyAll ops
+      return results.foldl (fun acc r => if r == 0 then acc + 1 else acc) 0
+    let okCount ← act.block
+    if okCount != 32 then
+      throw (IO.userError s!"R7 expected 32 completions on AsyncRing.start 1, got {okCount}")
+    IO.println "[PASS] R7 AsyncRing.start 1 minimum-entry clamp (32 concurrent ops, no livelock)"
+  finally
+    ar.shutdown
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1147,12 +1213,14 @@ def main : IO UInt32 := do
   testM12Splice
   testM12FilesystemOps
 
-  -- Hardening regression checks (R1–R5)
+  -- Hardening regression checks (R1–R7)
   testRegSqpollBackpressure
   testRegSwitchCancelMultishot
   testRegClosedHandleGuard
   testRegTwoSlotSmallPool
   testRegAsyncRingBackpressureAndSelectCancel
+  testRegMultishotSerializationAndIsolation
+  testRegAsyncRingMinEntries
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R5 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R7 checks passed ==="
   return 0
