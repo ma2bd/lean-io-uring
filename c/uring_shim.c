@@ -34,8 +34,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1119,6 +1121,44 @@ LEAN_EXPORT uint64_t lean_uring_current_tid(uint32_t unused) {
     return (uint64_t)(uintptr_t)pthread_self();
 }
 
+LEAN_EXPORT lean_obj_res lean_uring_set_tcp_nodelay(uint32_t fd_bits, uint8_t enable) {
+    int opt = enable ? 1 : 0;
+    if (setsockopt((int32_t)fd_bits, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_uring_ignore_sigpipe(uint32_t unused) {
+    (void)unused;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Block SIGTERM and SIGINT on the calling thread and return a non-blocking, close-on-exec
+ * Linux signalfd(2) suitable for asynchronous `IORING_OP_READ` (128B `struct signalfd_siginfo`). */
+LEAN_EXPORT lean_obj_res lean_uring_signalfd_term_int(uint32_t unused) {
+    (void)unused;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    int rc = pthread_sigmask(SIG_BLOCK, &mask, NULL);
+    if (rc != 0) {
+        return lean_io_result_mk_error(lean_decode_io_error(rc, NULL));
+    }
+    int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
 #else /* Non-Linux stub (allows Lean library & proofs to compile on macOS) */
 
 static lean_obj_res linux_only_err(void) {
@@ -1194,5 +1234,8 @@ LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t p) { (void)p; 
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd) { (void)fd; return linux_only_err(); }
 LEAN_EXPORT uint64_t lean_uring_current_tid(uint32_t u) { (void)u; return 0; }
+LEAN_EXPORT lean_obj_res lean_uring_set_tcp_nodelay(uint32_t fd, uint8_t en) { (void)fd; (void)en; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_ignore_sigpipe(uint32_t u) { (void)u; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_signalfd_term_int(uint32_t u) { (void)u; return linux_only_err(); }
 
 #endif

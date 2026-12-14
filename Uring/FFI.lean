@@ -262,6 +262,28 @@ private opaque currentTidRaw (unused : UInt32) : BaseIO UInt64
 /-- Return an opaque identifier for the calling OS thread (`pthread_self()` on Linux). -/
 def currentThreadId : BaseIO UInt64 := currentTidRaw 0
 
+@[extern "lean_uring_set_tcp_nodelay"]
+private opaque setTcpNoDelayRaw (fdBits : UInt32) (enable : UInt8) : IO Unit
+
+/-- Enable or disable `TCP_NODELAY` (Nagle's algorithm) on a TCP socket file descriptor. -/
+def setTcpNoDelay (fd : Int32) (enable : Bool := true) : IO Unit :=
+  setTcpNoDelayRaw fd.toUInt32 (if enable then 1 else 0)
+
+@[extern "lean_uring_ignore_sigpipe"]
+private opaque ignoreSigpipeRaw (unused : UInt32) : IO Unit
+
+/-- Install `SIG_IGN` for `SIGPIPE` so writes/sends to closed sockets return `-EPIPE` instead of terminating the process. -/
+def ignoreSigpipe : IO Unit := ignoreSigpipeRaw 0
+
+@[extern "lean_uring_signalfd_term_int"]
+private opaque signalfdTermIntRaw (unused : UInt32) : IO UInt32
+
+/-- Block `SIGTERM` and `SIGINT` on the calling thread and return a non-blocking, close-on-exec
+    Linux `signalfd(2)` suitable for arming `IORING_OP_READ` (128-byte `signalfd_siginfo`) in an
+    `io_uring` event loop for graceful shutdown. -/
+def signalfdTermInt : IO Int32 := do
+  return (← signalfdTermIntRaw 0).toInt32
+
 end Posix
 
 /-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeometry`. -/

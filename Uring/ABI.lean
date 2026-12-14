@@ -118,6 +118,8 @@ inductive Opcode where
   | recv
   /-- `IORING_OP_SPLICE` (30): kernel-to-kernel zero-copy pipe/file/socket data transfer. -/
   | splice
+  /-- `IORING_OP_SHUTDOWN` (34): asynchronous TCP/socket half-close or full shutdown. -/
+  | shutdown
   /-- `IORING_OP_RENAMEAT` (35): asynchronous path rename. -/
   | renameat
   /-- `IORING_OP_UNLINKAT` (36): asynchronous file/directory unlink. -/
@@ -146,6 +148,7 @@ def Opcode.toUInt8 : Opcode → UInt8
   | .send        => 26
   | .recv        => 27
   | .splice      => 30
+  | .shutdown    => 34
   | .renameat    => 35
   | .unlinkat    => 36
   | .mkdirat     => 37
@@ -184,6 +187,25 @@ namespace RecvFlags
 def none      : UInt16 := 0
 def multishot : UInt16 := 2 -- IORING_RECV_MULTISHOT
 end RecvFlags
+
+/- Flags for `IORING_OP_FSYNC` (`fsync_flags` / `opFlags`, checked by `c/abi_check.c`). -/
+namespace FsyncFlags
+def none     : UInt32 := 0
+def datasync : UInt32 := 1 -- IORING_FSYNC_DATASYNC (fdatasync(2) semantics)
+end FsyncFlags
+
+/- Socket message flags for `IORING_OP_SEND` / `IORING_OP_SEND_ZC` / `IORING_OP_RECV` (`msg_flags`, checked by `c/abi_check.c`). -/
+namespace MsgFlags
+def none     : UInt32 := 0
+def nosignal : UInt32 := 0x4000 -- MSG_NOSIGNAL (suppress SIGPIPE on closed peer)
+end MsgFlags
+
+/- Direction argument `how` for `IORING_OP_SHUTDOWN` (checked by `c/abi_check.c`). -/
+namespace ShutdownHow
+def rd   : UInt32 := 0 -- SHUT_RD
+def wr   : UInt32 := 1 -- SHUT_WR (TCP FIN half-close)
+def rdwr : UInt32 := 2 -- SHUT_RDWR
+end ShutdownHow
 
 /- Flags for `io_uring_enter`. -/
 namespace EnterFlags

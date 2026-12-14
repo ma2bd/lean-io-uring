@@ -47,8 +47,11 @@ extern _private.Uring.FFI.0.Uring.Posix.eventfdCreateRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdSignalRaw
 extern _private.Uring.FFI.0.Uring.Posix.fileSizeRaw
 extern _private.Uring.FFI.0.Uring.Posix.ftruncateRaw
+extern _private.Uring.FFI.0.Uring.Posix.ignoreSigpipeRaw
 extern _private.Uring.FFI.0.Uring.Posix.openFileRaw
 extern _private.Uring.FFI.0.Uring.Posix.pipeRaw
+extern _private.Uring.FFI.0.Uring.Posix.setTcpNoDelayRaw
+extern _private.Uring.FFI.0.Uring.Posix.signalfdTermIntRaw
 extern _private.Uring.FFI.0.Uring.Posix.tcpConnectRaw
 extern _private.Uring.FFI.0.Uring.Posix.tcpListenAddrRaw
 extern _private.Uring.FFI.0.Uring.Posix.tcpListenRaw

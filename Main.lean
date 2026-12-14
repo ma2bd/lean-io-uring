@@ -1378,6 +1378,71 @@ def testRegDirectUnalignedAndSoak : IO Unit := do
     throw (IO.userError s!"R15 soak expected 2000 ops, got {soakOps}")
   IO.println s!"[PASS] R15 O_DIRECT unaligned 13579B copy (supported={directRan}) + 1000-fiber/2000-op soak"
 
+/-- R16: Daemon & networking helpers (`IORING_OP_SHUTDOWN` TCP half-close, `TCP_NODELAY`,
+    `IORING_FSYNC_DATASYNC`, `MSG_NOSIGNAL`, `ignoreSigpipe`, `signalfdTermInt`). -/
+def testRegDaemonNetworkingHelpers : IO Unit := do
+  -- 1. TCP half-close (`Socket.shutdown ShutdownHow.wr`) + `Socket.setTcpNoDelay` + `MSG_NOSIGNAL`
+  Reactor.run (entries := 32) (bufferSlots := 8) (bufferSize := 4096) do
+    Switch.run fun sw => do
+      let listener ← Listener.bindLoopback sw 0
+      let serverDone ← IO.mkRef false
+      sw.fork do
+        let srv ← listener.accept sw
+        srv.setTcpNoDelay true
+        let req ← srv.recv 64
+        if String.fromUTF8! req != "half-close-req" then
+          throw (IO.userError s!"R16 unexpected req: {String.fromUTF8! req}")
+        -- Client half-closed write side via `IORING_OP_SHUTDOWN(SHUT_WR)`, so next recv must see EOF
+        let eof ← srv.recv 64
+        if eof.size != 0 then
+          throw (IO.userError s!"R16 expected EOF after SHUT_WR, got {eof.size} bytes")
+        -- Server can still write response over the half-open TCP stream!
+        srv.sendAll "half-close-resp".toUTF8
+        srv.close
+        serverDone.set true
+      let cli ← Socket.connectLoopback sw listener.port
+      cli.setTcpNoDelay true
+      cli.sendAll "half-close-req".toUTF8
+      cli.shutdown ShutdownHow.wr
+      let resp ← cli.recv 64
+      if String.fromUTF8! resp != "half-close-resp" then
+        throw (IO.userError s!"R16 unexpected resp: {String.fromUTF8! resp}")
+      let eof2 ← cli.recv 64
+      if eof2.size != 0 then
+        throw (IO.userError s!"R16 expected server EOF, got {eof2.size} bytes")
+      -- Sending onto a half-closed socket with `MSG_NOSIGNAL` must return an error cleanly (no SIGPIPE crash)
+      let sendErr ←
+        try
+          cli.sendAll "after-shutdown".toUTF8
+          pure false
+        catch e =>
+          pure (UringError.isErrno e Errno.epipe || UringError.isErrno e Errno.econnreset)
+      if !sendErr then
+        throw (IO.userError "R16 expected EPIPE/ECONNRESET on send after SHUT_WR")
+      while !(← serverDone.get) do
+        UringM.yield
+
+  -- 2. `File.fdatasync` (`IORING_FSYNC_DATASYNC`)
+  let syncPath := "/tmp/lean_uring_r16_datasync.bin"
+  let syncPayload := "wal-frame-datasync".toUTF8
+  Reactor.run (entries := 16) (bufferSlots := 4) (bufferSize := 4096) do
+    Switch.run fun sw => do
+      let f ← File.openWriteAsync sw syncPath
+      f.writeAt syncPayload 0
+      f.fdatasync
+  let gotSync ← IO.FS.readBinFile syncPath
+  try IO.FS.removeFile syncPath catch _ => pure ()
+  if gotSync != syncPayload then
+    throw (IO.userError "R16 File.fdatasync content mismatch")
+
+  -- 3. `Posix.ignoreSigpipe` & `Posix.signalfdTermInt`
+  Posix.ignoreSigpipe
+  let sfd ← Posix.signalfdTermInt
+  if sfd < 0 then
+    throw (IO.userError s!"R16 signalfdTermInt returned invalid fd={sfd}")
+  Posix.closeFd sfd
+  IO.println "[PASS] R16 Daemon helpers (IORING_OP_SHUTDOWN half-close, TCP_NODELAY, fdatasync, MSG_NOSIGNAL, signalfd)"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1438,7 +1503,7 @@ def main : IO UInt32 := do
   testM12Splice
   testM12FilesystemOps
 
-  -- Hardening regression checks (R1–R15)
+  -- Hardening regression checks (R1–R16)
   testRegSqpollBackpressure
   testRegSwitchCancelMultishot
   testRegClosedHandleGuard
@@ -1454,6 +1519,7 @@ def main : IO UInt32 := do
   testRegMultishotBackpressure
   testRegSpscThreadGuard
   testRegDirectUnalignedAndSoak
+  testRegDaemonNetworkingHelpers
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R15 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R16 checks passed ==="
   return 0

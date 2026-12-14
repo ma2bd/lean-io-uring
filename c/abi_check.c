@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
 #include <linux/io_uring.h>
@@ -55,6 +56,7 @@ _Static_assert(IORING_OP_WRITE        == 23, "IORING_OP_WRITE");
 _Static_assert(IORING_OP_SEND         == 26, "IORING_OP_SEND");
 _Static_assert(IORING_OP_RECV         == 27, "IORING_OP_RECV");
 _Static_assert(IORING_OP_SPLICE       == 30, "IORING_OP_SPLICE");
+_Static_assert(IORING_OP_SHUTDOWN     == 34, "IORING_OP_SHUTDOWN");
 _Static_assert(IORING_OP_RENAMEAT     == 35, "IORING_OP_RENAMEAT");
 _Static_assert(IORING_OP_UNLINKAT     == 36, "IORING_OP_UNLINKAT");
 _Static_assert(IORING_OP_MKDIRAT      == 37, "IORING_OP_MKDIRAT");
@@ -70,6 +72,11 @@ _Static_assert(IORING_CQE_F_NOTIF      == 0x8,       "IORING_CQE_F_NOTIF");
 _Static_assert(IORING_CQE_BUFFER_SHIFT == 16,        "IORING_CQE_BUFFER_SHIFT");
 _Static_assert(IORING_ACCEPT_MULTISHOT == 0x1,       "IORING_ACCEPT_MULTISHOT");
 _Static_assert(IORING_RECV_MULTISHOT   == 0x2,       "IORING_RECV_MULTISHOT");
+_Static_assert(IORING_FSYNC_DATASYNC   == 0x1,       "IORING_FSYNC_DATASYNC");
+_Static_assert(MSG_NOSIGNAL            == 0x4000,    "MSG_NOSIGNAL");
+_Static_assert(SHUT_RD                 == 0,         "SHUT_RD");
+_Static_assert(SHUT_WR                 == 1,         "SHUT_WR");
+_Static_assert(SHUT_RDWR               == 2,         "SHUT_RDWR");
 _Static_assert(IORING_FILE_INDEX_ALLOC == 0xFFFFFFFFU, "IORING_FILE_INDEX_ALLOC");
 _Static_assert(STATX_SIZE              == 0x200U,    "STATX_SIZE");
 _Static_assert(AT_REMOVEDIR            == 0x200,     "AT_REMOVEDIR");

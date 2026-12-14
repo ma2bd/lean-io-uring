@@ -41,6 +41,8 @@ inductive CoreOp where
   | sendZc      (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0) (zcFlags : UInt16 := 0)
   /-- `IORING_OP_SPLICE`: kernel-to-kernel zero-copy transfer between `fdIn` and `fdOut`. -/
   | splice      (fdIn : Int32) (offIn : UInt64) (fdOut : Int32) (offOut : UInt64) (len : UInt32) (flags : UInt32 := 0)
+  /-- `IORING_OP_SHUTDOWN`: asynchronous socket shutdown (`ShutdownHow.rd`, `.wr`, or `.rdwr`). -/
+  | shutdown    (fd : Int32) (how : UInt32 := ShutdownHow.wr)
   /-- `IORING_OP_OPENAT` allocating directly into the registered fixed-file table (`IORING_FILE_INDEX_ALLOC`). -/
   | openatDirect (dirfd : Int32) (pathAddr : UInt64) (nativeFlags : UInt32) (mode : UInt32 := 0o644) (fileIndex : UInt32 := fileIndexAlloc)
   /-- `IORING_OP_ACCEPT` allocating directly into the registered fixed-file table (`IORING_FILE_INDEX_ALLOC`). -/
@@ -113,6 +115,9 @@ def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) (sqeFlags : UInt8 := SqeFl
     { opcode := Opcode.splice.toUInt8, flags := sqeFlags, fd := fdOut, off := offOut,
       addr := offIn, len := len, opFlags := flags, userData := userData,
       fileIndex := fdIn.toUInt32 }
+  | .shutdown fd how =>
+    { opcode := Opcode.shutdown.toUInt8, flags := sqeFlags, fd := fd, len := how,
+      userData := userData }
   | .openatDirect dirfd pathAddr nativeFlags mode fileIndex =>
     let encodedIdx := if fileIndex == fileIndexAlloc then fileIndexAlloc else fileIndex + 1
     { opcode := Opcode.openat.toUInt8, flags := sqeFlags, fd := dirfd, addr := pathAddr,

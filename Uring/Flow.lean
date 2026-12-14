@@ -113,6 +113,11 @@ def fsync (f : File) (flags : UInt32 := 0) : UringM Unit := do
   let _ ← f.sw.submitChecked (.fsync f.fd flags)
   pure ()
 
+/-- Asynchronously flush file data (without unnecessary metadata updates) via `IORING_OP_FSYNC`
+    with `FsyncFlags.datasync` (`IORING_FSYNC_DATASYNC`). -/
+def fdatasync (f : File) : UringM Unit :=
+  f.fsync FsyncFlags.datasync
+
 /-- Zero-copy fixed-buffer positional read (`IORING_OP_READ_FIXED`) into a registered `SlotId`. -/
 def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
   f.checkOpen
@@ -231,6 +236,18 @@ def close (s : Socket) : UringM Unit := do
     let _ ← s.sw.submitChecked (.close s.fd)
     pure ()
 
+/-- Asynchronously half-close or shut down the socket via `IORING_OP_SHUTDOWN`
+    (defaults to `ShutdownHow.wr` to send a TCP `FIN` while keeping the read side open). -/
+def shutdown (s : Socket) (how : UInt32 := ShutdownHow.wr) : UringM Unit := do
+  s.checkOpen
+  let _ ← s.sw.submitChecked (.shutdown s.fd how)
+  pure ()
+
+/-- Enable or disable `TCP_NODELAY` (Nagle's algorithm) on this socket. -/
+def setTcpNoDelay (s : Socket) (enable : Bool := true) : UringM Unit := do
+  s.checkOpen
+  Posix.setTcpNoDelay s.fd enable
+
 /-- Zero-copy `IORING_OP_RECV` into a pinned `SlotId` (returns `0` on peer EOF). -/
 def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
   s.checkOpen
@@ -239,7 +256,7 @@ def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
   let res ← s.sw.submitChecked (.recv s.fd addr maxLen) (some slot)
   return res.toNatClampNeg
 
-/-- Zero-copy `IORING_OP_SEND` of `[offset, offset + len)` from a pinned `SlotId`, handling short writes. -/
+/-- Zero-copy `IORING_OP_SEND` (`MSG_NOSIGNAL`) of `[offset, offset + len)` from a pinned `SlotId`, handling short writes. -/
 def sendSlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM Unit := do
   s.checkOpen
   let r ← UringM.getReactor
@@ -248,7 +265,7 @@ def sendSlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM
   while sent < len do
     let rem := len - sent
     let res ← s.sw.submitChecked
-      (.send s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem) (some slot)
+      (.send s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem MsgFlags.nosignal) (some slot)
     let n := res.toNatClampNeg.toUInt32
     if n == 0 then
       throw (IO.userError "Socket.sendSlotRangeAll: peer closed connection mid-write")
@@ -259,7 +276,7 @@ def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit :=
   s.sendSlotRangeAll slot 0 len
 
 /--
-  Kernel zero-copy `IORING_OP_SEND_ZC` of `[offset, offset + len)` from a pinned `SlotId`.
+  Kernel zero-copy `IORING_OP_SEND_ZC` (`MSG_NOSIGNAL`) of `[offset, offset + len)` from a pinned `SlotId`.
   The pinned slot remains kernel-owned until the kernel delivers the `IORING_CQE_F_NOTIF`
   notification CQE confirming DMA completion.
 -/
@@ -271,7 +288,7 @@ def sendZeroCopySlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) 
   while sent < len do
     let rem := len - sent
     let res ← s.sw.submitChecked
-      (.sendZc s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem) (some slot)
+      (.sendZc s.fd (baseAddr + offset.toUInt64 + sent.toUInt64) rem MsgFlags.nosignal) (some slot)
     let n := res.toNatClampNeg.toUInt32
     if n == 0 then
       throw (IO.userError "Socket.sendZeroCopySlotRangeAll: peer closed connection mid-write")
