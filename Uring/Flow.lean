@@ -72,11 +72,19 @@ def openReadWrite (sw : Switch) (path : String) : UringM File := do
   let fd ← Posix.openFile path flags
   attach sw fd
 
+private def checkOpen (f : File) : UringM Unit := do
+  if ← f.closed.get then
+    throw (IO.userError "File handle is closed")
+
 /-- Query the file's current byte length via `fstat`. -/
-def size (f : File) : UringM UInt64 := Posix.fileSize f.fd
+def size (f : File) : UringM UInt64 := do
+  f.checkOpen
+  Posix.fileSize f.fd
 
 /-- Resize the file via `ftruncate` (useful for pre-allocating destination files in `urcp`). -/
-def truncate (f : File) (sz : UInt64) : UringM Unit := Posix.ftruncate f.fd sz
+def truncate (f : File) (sz : UInt64) : UringM Unit := do
+  f.checkOpen
+  Posix.ftruncate f.fd sz
 
 /-- Explicitly close the file asynchronously via `IORING_OP_CLOSE` (idempotent). -/
 def close (f : File) : UringM Unit := do
@@ -87,11 +95,13 @@ def close (f : File) : UringM Unit := do
 
 /-- Asynchronously flush file data and metadata to disk via `IORING_OP_FSYNC`. -/
 def fsync (f : File) (flags : UInt32 := 0) : UringM Unit := do
+  f.checkOpen
   let _ ← f.sw.submitChecked (.fsync f.fd flags)
   pure ()
 
 /-- Zero-copy fixed-buffer positional read (`IORING_OP_READ_FIXED`) into a registered `SlotId`. -/
 def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
+  f.checkOpen
   let r ← UringM.getReactor
   let addr ← r.slotAddr slot
   let res ← f.sw.submitChecked (.readFixed f.fd slot.toBufferIndex addr len offset) (some slot)
@@ -99,6 +109,7 @@ def readFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : Ur
 
 /-- Zero-copy fixed-buffer positional write (`IORING_OP_WRITE_FIXED`) from a registered `SlotId`. -/
 def writeFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Nat := do
+  f.checkOpen
   let r ← UringM.getReactor
   let addr ← r.slotAddr slot
   let res ← f.sw.submitChecked (.writeFixed f.fd slot.toBufferIndex addr len offset) (some slot)
@@ -106,6 +117,7 @@ def writeFixedAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : U
 
 /-- Write the complete `[0, len)` slice of a registered `SlotId` at `offset`, handling short writes. -/
 def writeFixedAllAt (f : File) (slot : SlotId) (len : UInt32) (offset : UInt64) : UringM Unit := do
+  f.checkOpen
   let r ← UringM.getReactor
   let baseAddr ← r.slotAddr slot
   let mut written : UInt32 := 0
@@ -166,6 +178,10 @@ def connectLoopback (sw : Switch) (port : UInt16) : UringM Socket := do
   let fd ← Posix.tcpConnectLoopback port
   attach sw fd
 
+private def checkOpen (s : Socket) : UringM Unit := do
+  if ← s.closed.get then
+    throw (IO.userError "Socket handle is closed")
+
 /-- Explicitly close the socket asynchronously via `IORING_OP_CLOSE` (idempotent). -/
 def close (s : Socket) : UringM Unit := do
   let already ← s.closed.modifyGet fun c => (c, true)
@@ -175,6 +191,7 @@ def close (s : Socket) : UringM Unit := do
 
 /-- Zero-copy `IORING_OP_RECV` into a pinned `SlotId` (returns `0` on peer EOF). -/
 def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
+  s.checkOpen
   let r ← UringM.getReactor
   let addr ← r.slotAddr slot
   let res ← s.sw.submitChecked (.recv s.fd addr maxLen) (some slot)
@@ -182,6 +199,7 @@ def recvSlot (s : Socket) (slot : SlotId) (maxLen : UInt32) : UringM Nat := do
 
 /-- Zero-copy `IORING_OP_SEND` of `[offset, offset + len)` from a pinned `SlotId`, handling short writes. -/
 def sendSlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM Unit := do
+  s.checkOpen
   let r ← UringM.getReactor
   let baseAddr ← r.slotAddr slot
   let mut sent : UInt32 := 0
@@ -204,6 +222,7 @@ def sendSlotAll (s : Socket) (slot : SlotId) (len : UInt32) : UringM Unit :=
   notification CQE confirming DMA completion.
 -/
 def sendZeroCopySlotRangeAll (s : Socket) (slot : SlotId) (offset len : UInt32) : UringM Unit := do
+  s.checkOpen
   let r ← UringM.getReactor
   let baseAddr ← r.slotAddr slot
   let mut sent : UInt32 := 0
@@ -266,8 +285,13 @@ def bindLoopback (sw : Switch) (port : UInt16 := 0) (backlog : UInt32 := 128) : 
       pure ())
   return l
 
+private def checkOpen (l : Listener) : UringM Unit := do
+  if ← l.closed.get then
+    throw (IO.userError "Listener handle is closed")
+
 /-- Accept a new client connection via `IORING_OP_ACCEPT` and attach it to `clientSw`. -/
 def accept (l : Listener) (clientSw : Switch) : UringM Socket := do
+  l.checkOpen
   let clientFd ← l.sw.submitChecked (.accept l.fd)
   Socket.attach clientSw clientFd
 
@@ -275,41 +299,47 @@ def accept (l : Listener) (clientSw : Switch) : UringM Socket := do
   Arm a single multishot `IORING_OP_ACCEPT` (`IORING_ACCEPT_MULTISHOT`) that invokes
   `onConn` for every incoming connection (forked onto `clientSw`) until `maxConns`
   connections have been accepted (or indefinitely if `maxConns == 0`).
-  Automatically cancels and drains the multishot accept SQE when `maxConns` is reached.
+  Tracked on `l.sw` so sibling errors cancel and drain the multishot accept cleanly.
 -/
 def acceptMultishot (l : Listener) (clientSw : Switch) (maxConns : Nat := 0)
-    (onConn : Socket → UringM Unit) : UringM Unit := ⟨fun r k => do
-  let countRef ← IO.mkRef (0 : Nat)
-  let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
-  let finishedRef ← IO.mkRef false
-  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
-    let first ← finishedRef.modifyGet fun d => (!d, true)
-    if first then k res
-  let onEvent : RawCqe → IO Unit := fun cqe => do
-    if cqe.isOk then
-      let clientFd := cqe.res
-      let n ← countRef.modifyGet fun c => (c + 1, c + 1)
-      let spawnAct : UringM Unit := do
-        let sock ← Socket.attach clientSw clientFd
-        clientSw.fork (onConn sock)
-      spawnAct.runCont r fun _ => pure ()
-      if maxConns > 0 && n ≥ maxConns && cqe.hasMore then
-        if let some tok ← tokRef.get then
-          r.cancelToken tok
-      if !cqe.hasMore then
-        completeOnce (.ok ())
-    else
-      if !cqe.hasMore then
-        -- Normal termination via -ECANCELED after hitting maxConns
-        if cqe.errno? == some Errno.ecanceled && maxConns > 0 then
+    (onConn : Socket → UringM Unit) : UringM Unit := do
+  l.checkOpen
+  ⟨fun r k => do
+    let countRef ← IO.mkRef (0 : Nat)
+    let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
+    let finishedRef ← IO.mkRef false
+    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+      let first ← finishedRef.modifyGet fun d => (!d, true)
+      if first then k res
+    let onEvent : RawCqe → IO Unit := fun cqe => do
+      if cqe.isOk then
+        let clientFd := cqe.res
+        let n ← countRef.modifyGet fun c => (c + 1, c + 1)
+        let spawnAct : UringM Unit := do
+          let sock ← Socket.attach clientSw clientFd
+          clientSw.fork (onConn sock)
+        spawnAct.runCont r fun
+          | .ok ()   => pure ()
+          | .error e => do
+            clientSw.recordError e
+            l.sw.recordError e
+        if maxConns > 0 && n ≥ maxConns && cqe.hasMore then
+          if let some tok ← tokRef.get then
+            r.cancelToken tok
+        if !cqe.hasMore then
           completeOnce (.ok ())
-        else
-          completeOnce (.error (IO.userError s!"acceptMultishot failed with res={cqe.res}"))
-  try
-    let tok ← r.submitMultishot (.accept l.fd 0 AcceptFlags.multishot.toUInt16) onEvent
-    tokRef.set (some tok)
-  catch e =>
-    completeOnce (.error e)⟩
+      else
+        if !cqe.hasMore then
+          let swCancelling ← l.sw.isCancelling
+          if cqe.errno? == some Errno.ecanceled && (maxConns > 0 || swCancelling) then
+            completeOnce (.ok ())
+          else
+            completeOnce (.error (IO.userError s!"acceptMultishot failed with res={cqe.res}"))
+    try
+      let tok ← l.sw.submitMultishot (.accept l.fd 0 AcceptFlags.multishot.toUInt16) onEvent
+      tokRef.set (some tok)
+    catch e =>
+      completeOnce (.error e)⟩
 
 /-- Explicitly close the listener asynchronously via `IORING_OP_CLOSE` (idempotent). -/
 def close (l : Listener) : UringM Unit := do
@@ -347,6 +377,7 @@ def create (sw : Switch) (entries : UInt32) (bufferSize : UInt32) (bgid : UInt16
     buffer `bid` from `br` only when data arrives. Returns empty `ByteArray` on peer EOF,
     otherwise copies out and immediately recycles `bid` back to the kernel. -/
 def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
+  sock.checkOpen
   let cqe ← br.sw.submitOp (.recvBufferRing sock.fd br.bgid 0 0) none
   if !cqe.isOk then
     throw (IO.userError s!"BufferRing.recvFrom failed with res={cqe.res}")
@@ -366,66 +397,74 @@ def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
   Arm a single multishot `IORING_OP_RECV` (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`)
   streaming incoming chunks from `sock` via provided buffer ring `br` with zero per-request
   SQE submission. Recycles each kernel-selected buffer ID immediately and invokes `onChunk`
-  for every non-empty packet. Completes cleanly on peer EOF (`res == 0`) or error.
+  for every non-empty packet. Tracked on `br.sw` for automatic cancellation on sibling error.
 -/
 def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → UringM Unit) :
-    UringM Unit := ⟨fun r k => do
-  let finishedRef ← IO.mkRef false
-  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
-    let first ← finishedRef.modifyGet fun d => (!d, true)
-    if first then k res
-  let onEvent : RawCqe → IO Unit := fun cqe => do
-    if cqe.isOk then
-      let n := cqe.res.toNatClampNeg
-      if n == 0 then
+    UringM Unit := do
+  sock.checkOpen
+  ⟨fun r k => do
+    let finishedRef ← IO.mkRef false
+    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+      let first ← finishedRef.modifyGet fun d => (!d, true)
+      if first then k res
+    let onEvent : RawCqe → IO Unit := fun cqe => do
+      if cqe.isOk then
+        let n := cqe.res.toNatClampNeg
+        if n == 0 then
+          if let some bid := cqe.bufferId? then
+            RawBufferRing.recycle br.raw bid
+          if !cqe.hasMore then completeOnce (.ok ())
+        else
+          match cqe.bufferId? with
+          | some bid =>
+            let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
+            RawBufferRing.recycle br.raw bid
+            (onChunk bs).runCont r fun
+              | .ok ()   => pure ()
+              | .error e => br.sw.recordError e
+            if !cqe.hasMore then completeOnce (.ok ())
+          | none =>
+            if !cqe.hasMore then
+              completeOnce (.error (IO.userError "BufferRing.recvMultishot: missing IORING_CQE_F_BUFFER"))
+      else
         if let some bid := cqe.bufferId? then
           RawBufferRing.recycle br.raw bid
-        if !cqe.hasMore then completeOnce (.ok ())
-      else
-        match cqe.bufferId? with
-        | some bid =>
-          let bs ← RawBufferRing.readBytes br.raw bid (UInt32.ofNat n)
-          RawBufferRing.recycle br.raw bid
-          (onChunk bs).runCont r fun _ => pure ()
-          if !cqe.hasMore then completeOnce (.ok ())
-        | none =>
-          if !cqe.hasMore then
-            completeOnce (.error (IO.userError "BufferRing.recvMultishot: missing IORING_CQE_F_BUFFER"))
-    else
-      if let some bid := cqe.bufferId? then
-        RawBufferRing.recycle br.raw bid
-      if !cqe.hasMore then
-        completeOnce (.ok ())
-  try
-    let _ ← r.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
-  catch e =>
-    completeOnce (.error e)⟩
+        if !cqe.hasMore then
+          completeOnce (.ok ())
+    try
+      let _ ← br.sw.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
+    catch e =>
+      completeOnce (.error e)⟩
 
 /--
   Zero-copy multishot `IORING_OP_RECV` variant: recycles each kernel-selected buffer ID
   immediately and invokes `onBytes n` with the received byte count without copying the
-  payload into Lean's heap. Ideal for high-throughput keep-alive servers.
+  payload into Lean's heap. Tracked on `br.sw` for automatic cancellation on sibling error.
 -/
 def recvMultishotCount (br : BufferRing) (sock : Socket) (onBytes : Nat → UringM Unit) :
-    UringM Unit := ⟨fun r k => do
-  let finishedRef ← IO.mkRef false
-  let completeOnce (res : Except IO.Error Unit) : IO Unit := do
-    let first ← finishedRef.modifyGet fun d => (!d, true)
-    if first then k res
-  let onEvent : RawCqe → IO Unit := fun cqe => do
-    if let some bid := cqe.bufferId? then
-      RawBufferRing.recycle br.raw bid
-    if cqe.isOk then
-      let n := cqe.res.toNatClampNeg
-      if n > 0 then
-        (onBytes n).runCont r fun _ => pure ()
-      if !cqe.hasMore then completeOnce (.ok ())
-    else
-      if !cqe.hasMore then completeOnce (.ok ())
-  try
-    let _ ← r.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
-  catch e =>
-    completeOnce (.error e)⟩
+    UringM Unit := do
+  sock.checkOpen
+  ⟨fun r k => do
+    let finishedRef ← IO.mkRef false
+    let completeOnce (res : Except IO.Error Unit) : IO Unit := do
+      let first ← finishedRef.modifyGet fun d => (!d, true)
+      if first then k res
+    let onEvent : RawCqe → IO Unit := fun cqe => do
+      if let some bid := cqe.bufferId? then
+        RawBufferRing.recycle br.raw bid
+      if cqe.isOk then
+        let n := cqe.res.toNatClampNeg
+        if n > 0 then
+          (onBytes n).runCont r fun
+            | .ok ()   => pure ()
+            | .error e => br.sw.recordError e
+        if !cqe.hasMore then completeOnce (.ok ())
+      else
+        if !cqe.hasMore then completeOnce (.ok ())
+    try
+      let _ ← br.sw.submitMultishot (.recvMultishot sock.fd br.bgid 0) onEvent
+    catch e =>
+      completeOnce (.error e)⟩
 
 end BufferRing
 
@@ -440,17 +479,17 @@ private def decodeUInt64LE (bs : ByteArray) (off : Nat) : UInt64 :=
 
 /-- Query a file's byte size asynchronously via `IORING_OP_STATX` (zero POSIX `stat` syscalls). -/
 def statxSize (path : String) : UringM UInt64 :=
-  UringM.withSlot fun pathSlot =>
-    UringM.withSlot fun statSlot => do
-      let r ← UringM.getReactor
-      let pathBytes := path.toUTF8.push 0
-      r.writeSlotBytes pathSlot pathBytes
-      let pathAddr ← r.slotAddr pathSlot
-      let statAddr ← r.slotAddr statSlot
-      let _ ← UringM.submitChecked (.statx atFdcwd pathAddr statAddr statxSizeMask 0) (some statSlot)
-      -- `struct statx.stx_size` is at byte offset 40 (verified by `c/abi_check.c`)
-      let statBytes ← r.readSlotBytes statSlot 256
-      return decodeUInt64LE statBytes 40
+  UringM.withTwoSlots fun pathSlot statSlot => do
+    let r ← UringM.getReactor
+    let pathBytes := path.toUTF8.push 0
+    r.writeSlotBytes pathSlot pathBytes
+    let pathAddr ← r.slotAddr pathSlot
+    let statAddr ← r.slotAddr statSlot
+    let _ ← UringM.submitChecked
+      (.statx atFdcwd pathAddr statAddr statxSizeMask 0) (some statSlot) SqeFlags.none [pathSlot]
+    -- `struct statx.stx_size` is at byte offset 40 (verified by `c/abi_check.c`)
+    let statBytes ← r.readSlotBytes statSlot 256
+    return decodeUInt64LE statBytes 40
 
 /-- Create a directory asynchronously via `IORING_OP_MKDIRAT`. -/
 def mkdir (path : String) (mode : UInt32 := 0o755) : UringM Unit :=
@@ -481,15 +520,15 @@ def rmdir (path : String) : UringM Unit :=
 
 /-- Rename a file or directory asynchronously via `IORING_OP_RENAMEAT`. -/
 def rename (oldPath newPath : String) : UringM Unit :=
-  UringM.withSlot fun oldSlot =>
-    UringM.withSlot fun newSlot => do
-      let r ← UringM.getReactor
-      r.writeSlotBytes oldSlot (oldPath.toUTF8.push 0)
-      r.writeSlotBytes newSlot (newPath.toUTF8.push 0)
-      let oldAddr ← r.slotAddr oldSlot
-      let newAddr ← r.slotAddr newSlot
-      let _ ← UringM.submitChecked (.renameat atFdcwd oldAddr atFdcwd newAddr 0) (some oldSlot)
-      pure ()
+  UringM.withTwoSlots fun oldSlot newSlot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes oldSlot (oldPath.toUTF8.push 0)
+    r.writeSlotBytes newSlot (newPath.toUTF8.push 0)
+    let oldAddr ← r.slotAddr oldSlot
+    let newAddr ← r.slotAddr newSlot
+    let _ ← UringM.submitChecked
+      (.renameat atFdcwd oldAddr atFdcwd newAddr 0) (some oldSlot) SqeFlags.none [newSlot]
+    pure ()
 
 end FS
 

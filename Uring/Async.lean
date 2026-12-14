@@ -25,12 +25,16 @@ namespace Uring
 
 /-- Pending cross-thread request handed to the dedicated `AsyncRing` reactor thread. -/
 private structure AsyncReq where
+  reqId   : UInt64
   op      : CoreOp
   promise : IO.Promise (Except IO.Error RawCqe)
 
 private structure AsyncInbox where
-  reqs     : Array AsyncReq := #[]
-  shutdown : Bool := false
+  nextId        : UInt64 := 1
+  reqs          : Array AsyncReq := #[]
+  cancelIds     : Array UInt64 := #[]
+  shutdown      : Bool := false
+  cancelOnClose : Bool := false
 
 /--
   Thread-safe asynchronous `io_uring` handle bridging into Lean 4's `IO.Promise` / `Task`
@@ -46,7 +50,11 @@ namespace AsyncRing
 
 private inductive EntryKind where
   | wakeup
-  | userReq (promise : IO.Promise (Except IO.Error RawCqe))
+  | cancelNoop
+  | userReq (reqId : UInt64) (promise : IO.Promise (Except IO.Error RawCqe))
+
+private def canceledCqe : RawCqe :=
+  { userData := 0, res := -Int32.ofInt Errno.ecanceled.toNat, flags := 0 }
 
 /-- Start a dedicated SPSC `io_uring` reactor thread bridged via `eventfd`. -/
 def start (entries : UInt32 := 64) : IO AsyncRing := do
@@ -54,21 +62,46 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
   let inbox ← Std.Mutex.new ({} : AsyncInbox)
 
   let loopTask ← IO.asTask (prio := .dedicated) do
-    let ring ← LinuxRing.openRing entries
-    let mut wakePool ← RegionPool.create 1 64
-    let some (wakeSlot, wakePool1) := wakePool.alloc
-      | do ring.close; throw (IO.userError "AsyncRing: failed to allocate eventfd slot")
-    wakePool := wakePool1
+    let ring ← try
+      LinuxRing.openRing entries
+    catch e =>
+      try Posix.closeFd wakeFd catch _ => pure ()
+      throw e
+    let wakePoolInit ← try
+      RegionPool.create 1 64
+    catch e =>
+      ring.close
+      try Posix.closeFd wakeFd catch _ => pure ()
+      throw e
+    let some (wakeSlot, wakePool1) := wakePoolInit.alloc
+      | do
+        wakePoolInit.destroy
+        ring.close
+        try Posix.closeFd wakeFd catch _ => pure ()
+        throw (IO.userError "AsyncRing: failed to allocate eventfd slot")
+    let mut wakePool := wakePool1
     let wakeAddr ← wakePool.slotAddr wakeSlot
 
     try
       let mut eng ← LinuxM.exec ring (CoreEngine.init (α := EntryKind))
+      -- Reserve 2 CQ admission slots for the persistent wakeup read and async cancels
+      -- so user traffic can never deadlock cancellation or wakeup delivery.
+      let userLimit : Nat := if eng.ring.cqGeometry.cap > 2 then eng.ring.cqGeometry.cap - 2 else 1
       let mut wakeArmed := false
       let mut shuttingDown := false
+      let mut cancelOnClose := false
+      let mut cancelIssuedOnClose := false
+      let mut pendingReqs : Array AsyncReq := #[]
+      let mut activeById : Array (UInt64 × UInt64) := #[]
+      let mut pendingCancels : Array UInt64 := #[]
 
-      while !shuttingDown || eng.inFlightCount > 0 do
-        -- 1. Arm persistent eventfd read so we wake immediately on cross-thread submits
-        if !shuttingDown && !wakeArmed then
+      while !shuttingDown || !pendingReqs.isEmpty || !pendingCancels.isEmpty || eng.inFlightCount > 0 do
+        -- 1. Arm persistent eventfd read so we wake immediately on cross-thread submits/cancels
+        if !shuttingDown && !wakeArmed && eng.inFlightCount < eng.ring.cqGeometry.cap then
+          if eng.ring.cachedSqFree == 0 then
+            match ← LinuxM.exec ring (eng.flush 0) with
+            | .ok (_, eng') => eng := eng'
+            | .error e => throw (IO.userError s!"AsyncRing wakeup flush failed: {e}")
           match ← LinuxM.exec ring (eng.submitOp (.read wakeFd wakeAddr 8 0) .wakeup (some wakeSlot)) with
           | .ok (tok, eng') =>
             eng := eng'
@@ -78,29 +111,92 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
             wakeArmed := true
           | .error e => throw (IO.userError s!"AsyncRing arm wakeup failed: {e}")
 
-        -- 2. Drain MPSC inbox from Lean worker threads into the SQ ring (batched!)
-        let (batch, reqShutdown) ← inbox.atomically do
+        -- 2. Drain MPSC inbox (requests, cancellations, shutdown flag) from Lean worker threads
+        let (batch, cids, reqShutdown, reqCancelOnClose) ← inbox.atomically do
           let s ← get
-          set { s with reqs := #[] }
-          return (s.reqs, s.shutdown)
+          set { s with reqs := #[], cancelIds := #[] }
+          return (s.reqs, s.cancelIds, s.shutdown, s.cancelOnClose)
         if reqShutdown then shuttingDown := true
+        if reqCancelOnClose then cancelOnClose := true
+        if !batch.isEmpty then
+          pendingReqs := pendingReqs ++ batch
 
-        for req in batch do
+        -- Process explicit cancellation requests (e.g. from `Selectable.one` losers)
+        for cid in cids do
+          let mut foundPending := false
+          let mut kept : Array AsyncReq := #[]
+          for r in pendingReqs do
+            if r.reqId == cid then
+              foundPending := true
+              r.promise.resolve (.ok canceledCqe)
+            else
+              kept := kept.push r
+          pendingReqs := kept
+          if !foundPending then
+            for (rid, tok) in activeById do
+              if rid == cid && !pendingCancels.contains tok then
+                pendingCancels := pendingCancels.push tok
+
+        -- On forced cancel-shutdown, cancel all pending and active user ops immediately
+        if shuttingDown && cancelOnClose && !cancelIssuedOnClose then
+          cancelIssuedOnClose := true
+          for r in pendingReqs do
+            r.promise.resolve (.ok canceledCqe)
+          pendingReqs := #[]
+          for (_, tok) in activeById do
+            if !pendingCancels.contains tok then
+              pendingCancels := pendingCancels.push tok
+
+        -- 3. Issue pending `IORING_OP_ASYNC_CANCEL` SQEs while CQ capacity allows
+        let mut remCancels : Array UInt64 := #[]
+        for tok in pendingCancels do
+          if eng.inFlightCount ≥ eng.ring.cqGeometry.cap then
+            remCancels := remCancels.push tok
+          else
+            match eng.table.lookup tok with
+            | none => pure () -- already completed
+            | some entry =>
+              if !entry.cancelling then
+                if eng.ring.cachedSqFree == 0 then
+                  match ← LinuxM.exec ring (eng.flush 0) with
+                  | .ok (_, eng') => eng := eng'
+                  | .error e => throw (IO.userError s!"AsyncRing cancel flush failed: {e}")
+                match ← LinuxM.exec ring (eng.submitCancel tok .cancelNoop) with
+                | .ok (_, eng') => eng := eng'
+                | .error _ => pure ()
+        pendingCancels := remCancels
+
+        -- 4. Drain `pendingReqs` into the SQ ring with CQ admission backpressure
+        let mut submittedIdx : Nat := 0
+        while submittedIdx < pendingReqs.size &&
+              activeById.size < userLimit &&
+              eng.inFlightCount + 1 < eng.ring.cqGeometry.cap do
+          let some req := pendingReqs[submittedIdx]?
+            | break
           if eng.ring.cachedSqFree == 0 then
             match ← LinuxM.exec ring (eng.flush 0) with
             | .ok (_, eng') => eng := eng'
             | .error e =>
               req.promise.resolve (.error (IO.userError e))
+              submittedIdx := submittedIdx + 1
               continue
-          match ← LinuxM.exec ring (eng.submitOp req.op (.userReq req.promise)) with
-          | .ok (_, eng') => eng := eng'
-          | .error e => req.promise.resolve (.error (IO.userError e))
+          match ← LinuxM.exec ring (eng.submitOp req.op (.userReq req.reqId req.promise)) with
+          | .ok (tok, eng') =>
+            eng := eng'
+            activeById := activeById.push (req.reqId, tok)
+          | .error e =>
+            req.promise.resolve (.error (IO.userError e))
+          submittedIdx := submittedIdx + 1
+        if submittedIdx > 0 then
+          pendingReqs := pendingReqs.extract submittedIdx pendingReqs.size
 
-        -- If shutting down and only wakeup is left, signal eventfd so the pending read drains cleanly
-        if shuttingDown && wakeArmed && eng.inFlightCount == 1 then
+        -- 5. If shutting down and only wakeup is left, signal eventfd so the read drains cleanly
+        if shuttingDown && wakeArmed && pendingReqs.isEmpty && pendingCancels.isEmpty &&
+           activeById.isEmpty && eng.inFlightCount == 1 then
           Posix.eventfdSignal wakeFd
 
-        if !shuttingDown || eng.inFlightCount > 0 then
+        -- 6. Flush and wait for completions when work is pending or in flight
+        if !shuttingDown || !pendingReqs.isEmpty || !pendingCancels.isEmpty || eng.inFlightCount > 0 then
           match ← LinuxM.exec ring (eng.flush 1) with
           | .error e => throw (IO.userError s!"AsyncRing flush failed: {e}")
           | .ok (_, eng1) =>
@@ -115,33 +211,49 @@ def start (entries : UInt32 := 64) : IO AsyncRing := do
                   | .ok p' => wakePool := p'
                   | .error e => throw (IO.userError e)
                   wakeArmed := false
-                | .userReq prom =>
+                | .cancelNoop => pure ()
+                | .userReq rid prom =>
+                  activeById := activeById.filter (·.1 != rid)
                   prom.resolve (.ok c.cqe)
     finally
       if let .ok p' := wakePool.release wakeSlot then
         p'.destroy
       ring.close
-      Posix.closeFd wakeFd
+      try Posix.closeFd wakeFd catch _ => pure ()
 
   return ⟨inbox, wakeFd, loopTask⟩
+
+/-- Submit a `CoreOp` and return both its cancellation request ID and completion `IO.Promise`. -/
+private def submitPromiseWithId (ar : AsyncRing) (op : CoreOp) :
+    IO (UInt64 × IO.Promise (Except IO.Error RawCqe)) := do
+  let prom ← IO.Promise.new
+  let (rid, closed) ← ar.inbox.atomically do
+    let s ← get
+    if s.shutdown then
+      return (0, true)
+    else
+      let rid := s.nextId
+      set { s with nextId := rid + 1, reqs := s.reqs.push { reqId := rid, op := op, promise := prom } }
+      return (rid, false)
+  if closed then
+    prom.resolve (.error (IO.userError "AsyncRing is shutting down"))
+  else
+    Posix.eventfdSignal ar.wakeFd
+  return (rid, prom)
+
+/-- Request asynchronous cancellation (`IORING_OP_ASYNC_CANCEL`) of a previously submitted request ID. -/
+private def cancelRequest (ar : AsyncRing) (reqId : UInt64) : IO Unit := do
+  if reqId == 0 then return
+  ar.inbox.atomically do
+    modify fun s => { s with cancelIds := s.cancelIds.push reqId }
+  try Posix.eventfdSignal ar.wakeFd catch _ => pure ()
 
 /--
   Submit any `CoreOp` from any Lean thread and receive an `IO.Promise` (convertible
   to a native `Task` via `prom.result!`) that resolves when the kernel CQE completes.
 -/
 def submitPromise (ar : AsyncRing) (op : CoreOp) : IO (IO.Promise (Except IO.Error RawCqe)) := do
-  let prom ← IO.Promise.new
-  let closed ← ar.inbox.atomically do
-    let s ← get
-    if s.shutdown then
-      return true
-    else
-      set { s with reqs := s.reqs.push { op := op, promise := prom } }
-      return false
-  if closed then
-    prom.resolve (.error (IO.userError "AsyncRing is shutting down"))
-  else
-    Posix.eventfdSignal ar.wakeFd
+  let (_, prom) ← ar.submitPromiseWithId op
   return prom
 
 /-- Submit any `CoreOp` and return a Lean `Task (Except IO.Error RawCqe)`. -/
@@ -169,27 +281,53 @@ def submitCheckedAsync (ar : AsyncRing) (op : CoreOp) : Std.Async.Async Int32 :=
   else
     throw (IO.userError s!"io_uring AsyncRing op failed with res={cqe.res}")
 
+private inductive SelectorState where
+  | idle
+  | registered (reqId : UInt64)
+  | unregistered
+
 /--
-  Create a `Std.Async.Selector RawCqe` for an `io_uring` operation, allowing `io_uring`
-  completions to participate in `Std.Async.Selectable.one` alongside `Std.Async.TCP` and
-  `Std.Async.Sleep` timers.
+  Create a cancellable `Std.Async.Selector RawCqe` for an `io_uring` operation, allowing
+  `io_uring` completions to participate in `Std.Async.Selectable.one` alongside
+  `Std.Async.TCP` and `Std.Async.Sleep` timers. If another branch wins the select,
+  `unregisterFn` issues `IORING_OP_ASYNC_CANCEL` for the losing `io_uring` request.
 -/
-def selector (ar : AsyncRing) (op : CoreOp) : Std.Async.Selector RawCqe :=
-  { tryFn := pure none
+def selector (ar : AsyncRing) (op : CoreOp) : IO (Std.Async.Selector RawCqe) := do
+  let stateRef : IO.Ref SelectorState ← IO.mkRef .idle
+  return {
+    tryFn := pure none
     registerFn := fun waiter => do
-      let prom ← ar.submitPromise op
+      let (rid, prom) ← ar.submitPromiseWithId op
+      let alreadyUnreg ← stateRef.modifyGet fun
+        | .unregistered => (true, .unregistered)
+        | _             => (false, .registered rid)
+      if alreadyUnreg then
+        ar.cancelRequest rid
       discard <| IO.mapTask (t := prom.result?) fun res? => do
         let res : Except IO.Error RawCqe :=
           match res? with
           | some r => r
           | none   => .error (IO.userError "AsyncRing selector promise dropped")
         waiter.race (pure ()) fun p => p.resolve res
-    unregisterFn := pure () }
+    unregisterFn := do
+      let rid? ← stateRef.modifyGet fun
+        | .registered rid => (some rid, .unregistered)
+        | _               => (none, .unregistered)
+      if let some rid := rid? then
+        ar.cancelRequest rid
+  }
 
-/-- Gracefully shut down the background reactor thread, draining all in-flight requests. -/
-def shutdown (ar : AsyncRing) : IO Unit := do
+/--
+  Gracefully shut down the background reactor thread, draining all in-flight requests.
+  Pass `cancelInFlight := true` to actively cancel any still-pending or blocking ops via
+  `IORING_OP_ASYNC_CANCEL` before closing the ring.
+-/
+def shutdown (ar : AsyncRing) (cancelInFlight : Bool := false) : IO Unit := do
   ar.inbox.atomically do
-    modify fun s => { s with shutdown := true }
+    modify fun s =>
+      { s with
+        shutdown := true
+        cancelOnClose := s.cancelOnClose || cancelInFlight }
   Posix.eventfdSignal ar.wakeFd
   match ar.workerTask.get with
   | .ok () => pure ()

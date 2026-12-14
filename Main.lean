@@ -743,9 +743,10 @@ def testM11StdAsyncAdapter : IO Unit := do
       let results ← Std.Async.Async.concurrentlyAll ops
       let okCount := results.foldl (fun acc r => if r == 0 then acc + 1 else acc) 0
       -- 2. Race io_uring Selector against a libuv Std.Async.Sleep timer via Selectable.one
+      let sel ← ar.selector .nop
       let timer ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofInt 500)
       let wonUring ← Std.Async.Selectable.one #[
-        Std.Async.Selectable.case (ar.selector .nop) (fun cqe => pure cqe.isOk),
+        Std.Async.Selectable.case sel (fun cqe => pure cqe.isOk),
         Std.Async.Selectable.case timer.selector (fun _ => pure false)
       ]
       return (okCount, wonUring)
@@ -926,6 +927,166 @@ def testM12FilesystemOps : IO Unit := do
     throw (IO.userError s!"M12.5 statx size mismatch: got {sz}, expected {msg.size}")
   IO.println s!"[PASS] M12.5 Linux async FS ops (mkdirat/fsync/statx={sz}B/renameat/unlinkat/rmdir)"
 
+/-- R1: `SQPOLL` backpressure when concurrent fibers overflow a small SQ inside `submitCoreOp`. -/
+def testRegSqpollBackpressure : IO Unit := do
+  let nFibers : Nat := 64
+  let doneRef ← IO.mkRef (0 : Nat)
+  Reactor.run (entries := 8) (bufferSlots := 2) (bufferSize := 512)
+      (setupFlags := SetupFlags.sqpoll) do
+    Switch.run fun sw => do
+      for _ in [:nFibers] do
+        sw.fork do
+          let cqe ← sw.submitOp .nop
+          if !cqe.isOk then
+            throw (IO.userError s!"R1 SQPOLL backpressure NOP failed: res={cqe.res}")
+          doneRef.modify (· + 1)
+      UringM.yield
+  let got ← doneRef.get
+  if got != nFibers then
+    throw (IO.userError s!"R1 expected {nFibers} SQPOLL backpressure completions, got {got}")
+  IO.println s!"[PASS] R1 SQPOLL backpressure flush propagation ({got} fibers on 8-entry SQPOLL ring)"
+
+/-- R2: `Switch` cancels unbounded `acceptMultishot` and `recvMultishot` cleanly on sibling error. -/
+def testRegSwitchCancelMultishot : IO Unit := do
+  let caughtAccept ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 1024) do
+    try
+      Switch.run fun sw => do
+        let listener ← Listener.bindLoopback sw 0 16
+        sw.fork do
+          listener.acceptMultishot sw 0 fun conn => do
+            let _ ← conn.recv 64
+            conn.close
+        UringM.sleepMs 15
+        throw (IO.userError "r2-accept-sibling-fail")
+      return false
+    catch e =>
+      return toString e == "r2-accept-sibling-fail"
+  if !caughtAccept then
+    throw (IO.userError "R2 failed to cancel unbounded acceptMultishot on Switch error")
+
+  let caughtRecv ← Reactor.run (entries := 32) (bufferSlots := 4) (bufferSize := 1024) do
+    try
+      Switch.run fun sw => do
+        let br ← BufferRing.create sw 8 256 11
+        let listener ← Listener.bindLoopback sw 0 16
+        let connectedRef ← IO.mkRef false
+        sw.fork do
+          let srv ← listener.accept sw
+          connectedRef.set true
+          br.recvMultishot srv fun _ => pure ()
+        let _cli ← Socket.connectLoopback sw listener.port
+        UringM.sleepMs 15
+        throw (IO.userError "r2-recv-sibling-fail")
+      return false
+    catch e =>
+      return toString e == "r2-recv-sibling-fail"
+  if !caughtRecv then
+    throw (IO.userError "R2 failed to cancel recvMultishot on Switch error")
+  IO.println "[PASS] R2 Switch cancellation unwinds unbounded acceptMultishot & recvMultishot cleanly"
+
+/-- R3: Stale-handle guard on closed `File`/`Socket`/`Listener` and post-close `RawRing` safety. -/
+def testRegClosedHandleGuard : IO Unit := do
+  let path := "/tmp/lean_uring_r3_closed.bin"
+  IO.FS.writeBinFile path "hello".toUTF8
+  Reactor.run (entries := 16) (bufferSlots := 2) (bufferSize := 512) do
+    Switch.run fun sw => do
+      let f ← File.openRead sw path
+      f.close
+      let fileRejected ← try
+        let _ ← f.readAt 5 0
+        pure false
+      catch _ => pure true
+      if !fileRejected then
+        throw (IO.userError "R3 expected closed File.readAt to throw")
+
+      let listener ← Listener.bindLoopback sw 0 8
+      let cli ← Socket.connectLoopback sw listener.port
+      let srv ← listener.accept sw
+      cli.close
+      let sockRejected ← try
+        let _ ← cli.recv 16
+        pure false
+      catch _ => pure true
+      if !sockRejected then
+        throw (IO.userError "R3 expected closed Socket.recv to throw")
+      srv.close
+      listener.close
+      let listenerRejected ← try
+        let _ ← listener.accept sw
+        pure false
+      catch _ => pure true
+      if !listenerRejected then
+        throw (IO.userError "R3 expected closed Listener.accept to throw")
+  -- Verify post-close RawRing access returns safe defaults instead of SIGSEGV
+  let ring ← LinuxRing.openRing 8
+  ring.close
+  let _ ← RawRing.loadSqHeadAcquire ring.raw
+  let _ ← RawRing.loadSqFlagsAcquire ring.raw
+  let _ ← RawRing.loadCqTailAcquire ring.raw
+  let _ ← RawRing.cqeUserData ring.raw 0
+  IO.println "[PASS] R3 Closed File/Socket/Listener guards & post-close RawRing safety"
+
+/-- R4: Concurrent two-slot `FS.statxSize` / `FS.rename` on a 2-slot pool (no deadlock, both slots pinned). -/
+def testRegTwoSlotSmallPool : IO Unit := do
+  let dir := "/tmp/lean_uring_r4_twoslot"
+  try IO.FS.createDirAll dir catch _ => pure ()
+  let mut paths : Array String := #[]
+  for i in [:6] do
+    let p := s!"{dir}/f{i}.bin"
+    IO.FS.writeBinFile p (ByteArray.mk (Array.replicate (100 + i) 0x42))
+    paths := paths.push p
+  let totalRef ← IO.mkRef (0 : UInt64)
+  -- Only 2 slots total across 6 concurrent fibers: nested `withSlot` would deadlock here!
+  Reactor.run (entries := 32) (bufferSlots := 2) (bufferSize := 512) do
+    Switch.run fun sw => do
+      for p in paths do
+        sw.fork do
+          let sz ← FS.statxSize p
+          totalRef.modify (· + sz)
+      UringM.yield
+  for p in paths do
+    try IO.FS.removeFile p catch _ => pure ()
+  try IO.FS.removeDir dir catch _ => pure ()
+  let total ← totalRef.get
+  -- 100 + 101 + 102 + 103 + 104 + 105 = 615
+  if total != 615 then
+    throw (IO.userError s!"R4 expected total size 615, got {total}")
+  IO.println s!"[PASS] R4 Atomic two-slot FS.statxSize on 2-slot pool (6 concurrent fibers, total={total}B)"
+
+/-- R5: `AsyncRing` CQ admission backpressure (> cqCap concurrent ops) & `Selector` kernel cancel. -/
+def testRegAsyncRingBackpressureAndSelectCancel : IO Unit := do
+  let ar ← AsyncRing.start 16 -- cqCap = 32, submit 128 concurrent ops!
+  let (rfd, wfd) ← Posix.pipe
+  let mut bufPool ← RegionPool.create 1 64
+  let some (slot, bufPool1) := bufPool.alloc | throw (IO.userError "R5 alloc slot")
+  bufPool := bufPool1
+  let bufAddr ← bufPool.slotAddr slot
+  try
+    let act : Std.Async.Async (Nat × Bool) := do
+      let ops : Array (Std.Async.Async Int32) :=
+        (Array.range 128).map fun _ => ar.submitCheckedAsync .nop
+      let results ← Std.Async.Async.concurrentlyAll ops
+      let okCount := results.foldl (fun acc r => if r == 0 then acc + 1 else acc) 0
+      -- Race a blocking empty-pipe read against a 20ms timer; timer wins and cancels the pipe read
+      let readSel ← ar.selector (.read rfd bufAddr 64 0)
+      let timer ← Std.Async.Sleep.mk (Std.Time.Millisecond.Offset.ofInt 20)
+      let timerWon ← Std.Async.Selectable.one #[
+        Std.Async.Selectable.case readSel (fun _ => pure false),
+        Std.Async.Selectable.case timer.selector (fun _ => pure true)
+      ]
+      return (okCount, timerWon)
+    let (okCount, timerWon) ← act.block
+    if okCount != 128 || !timerWon then
+      throw (IO.userError s!"R5 failed: okCount={okCount}, timerWon={timerWon}")
+    IO.println "[PASS] R5 AsyncRing 128-op backpressure (entries=16) + Selectable.one IORING_OP_ASYNC_CANCEL"
+  finally
+    -- Shutdown must return promptly (not hang!) because unregisterFn cancelled the pipe read
+    ar.shutdown
+    if let .ok p' := bufPool.release slot then
+      p'.destroy
+    try Posix.closeFd rfd catch _ => pure ()
+    try Posix.closeFd wfd catch _ => pure ()
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -986,5 +1147,12 @@ def main : IO UInt32 := do
   testM12Splice
   testM12FilesystemOps
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 checks passed ==="
+  -- Hardening regression checks (R1–R5)
+  testRegSqpollBackpressure
+  testRegSwitchCancelMultishot
+  testRegClosedHandleGuard
+  testRegTwoSlotSmallPool
+  testRegAsyncRingBackpressureAndSelectCancel
+
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R5 checks passed ==="
   return 0

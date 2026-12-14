@@ -52,8 +52,8 @@ jobs:
 
       - name: Replay compiled oleans through independent kernel checker (leanchecker)
         run: |
-          lake env leanchecker Uring
-          lake env leanchecker UringSpec
+          lake env leanchecker --fresh Uring
+          lake env leanchecker --fresh UringSpec
           lake env leanchecker Main
 
       - name: Cache Verso manual dependencies and build artifacts

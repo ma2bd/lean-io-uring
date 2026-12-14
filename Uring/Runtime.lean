@@ -32,8 +32,12 @@ structure ReactorState where
   readyQueue     : Array (IO Unit) := #[]
   /-- Fibers suspended waiting for a free pinned buffer slot in `pool`. -/
   slotWaiters    : Array (SlotId → IO Unit) := #[]
+  /-- Fibers suspended waiting atomically for two free pinned buffer slots in `pool`. -/
+  twoSlotWaiters : Array (SlotId → SlotId → IO Unit) := #[]
   /-- Fibers suspended due to SQ/CQ admission backpressure. -/
   submitWaiters  : Array (IO Unit) := #[]
+  /-- Extra pinned slots loaned to the kernel for multi-buffer ops (e.g., `statx`, `renameat`). -/
+  extraSlots     : Array (UInt64 × List SlotId) := #[]
 
 /-- Handle to the single-domain SPSC reactor running on the current OS thread. -/
 structure Reactor where
@@ -100,26 +104,68 @@ private def drainReady (r : Reactor) : IO Nat := do
 /-- Allocate a pinned buffer slot immediately, or suspend until another fiber releases one. -/
 def acquireSlot (r : Reactor) (k : SlotId → IO Unit) : IO Unit := do
   let allocated? ← r.state.modifyGet fun st =>
-    match st.pool.alloc with
-    | some (s, pool') => (some s, { st with pool := pool' })
-    | none => (none, { st with slotWaiters := st.slotWaiters.push k })
+    if st.twoSlotWaiters.isEmpty then
+      match st.pool.alloc with
+      | some (s, pool') => (some s, { st with pool := pool' })
+      | none => (none, { st with slotWaiters := st.slotWaiters.push k })
+    else
+      -- Avoid starving pending atomic two-slot waiters when slots are scarce.
+      (none, { st with slotWaiters := st.slotWaiters.push k })
   if let some s := allocated? then
     k s
 
-/-- Release a `userOwned` pinned buffer slot, waking the oldest waiting fiber if any. -/
+/--
+  Atomically allocate two distinct pinned buffer slots at once, or suspend without
+  holding any slot until two are available (preventing nested `withSlot` deadlock).
+-/
+def acquireTwoSlots (r : Reactor) (onErr : IO.Error → IO Unit)
+    (k : SlotId → SlotId → IO Unit) : IO Unit := do
+  let res : Except IO.Error (Option (SlotId × SlotId)) ← r.state.modifyGet fun st =>
+    if st.pool.state.slotCount < 2 then
+      (.error (IO.userError "Reactor.acquireTwoSlots: RegionPool requires at least 2 buffer slots"), st)
+    else
+      match st.pool.alloc with
+      | some (s1, p1) =>
+        match p1.alloc with
+        | some (s2, p2) => (.ok (some (s1, s2)), { st with pool := p2 })
+        | none => (.ok none, { st with twoSlotWaiters := st.twoSlotWaiters.push k })
+      | none => (.ok none, { st with twoSlotWaiters := st.twoSlotWaiters.push k })
+  match res with
+  | .error e => onErr e
+  | .ok (some (s1, s2)) => k s1 s2
+  | .ok none => pure ()
+
+/-- Release a `userOwned` pinned buffer slot, waking waiting single- or two-slot fibers safely. -/
 def releaseSlot (r : Reactor) (s : SlotId) : IO Unit := do
   let woken? ← r.state.modifyGet fun st =>
-    if st.slotWaiters.size > 0 then
-      -- Hand the already-`userOwned` slot directly to the next waiting fiber!
-      let nextK := st.slotWaiters[0]!
-      let rest := st.slotWaiters.extract 1 st.slotWaiters.size
-      (some nextK, { st with slotWaiters := rest })
-    else
-      match st.pool.release s with
-      | .ok pool' => (none, { st with pool := pool' })
-      | .error _  => (none, st)
-  if let some nextK := woken? then
-    r.enqueueReady (nextK s)
+    match st.pool.release s with
+    | .error _ =>
+      -- Never hand a kernel-owned or already-free slot to a waiting fiber!
+      (none, st)
+    | .ok pool' =>
+      if st.twoSlotWaiters.size > 0 then
+        match pool'.alloc with
+        | some (s1, p1) =>
+          match p1.alloc with
+          | some (s2, p2) =>
+            let nextK2 := st.twoSlotWaiters[0]!
+            let rest2 := st.twoSlotWaiters.extract 1 st.twoSlotWaiters.size
+            (some (nextK2 s1 s2), { st with pool := p2, twoSlotWaiters := rest2 })
+          | none =>
+            -- Keep this slot free so the next release satisfies the two-slot waiter.
+            (none, { st with pool := pool' })
+        | none => (none, { st with pool := pool' })
+      else if st.slotWaiters.size > 0 then
+        match pool'.alloc with
+        | some (s1, p1) =>
+          let nextK := st.slotWaiters[0]!
+          let rest := st.slotWaiters.extract 1 st.slotWaiters.size
+          (some (nextK s1), { st with pool := p1, slotWaiters := rest })
+        | none => (none, { st with pool := pool' })
+      else
+        (none, { st with pool := pool' })
+  if let some wakeAct := woken? then
+    r.enqueueReady wakeAct
 
 /-- Get the pinned memory address of a slot in the reactor's registered `RegionPool`. -/
 def slotAddr (r : Reactor) (s : SlotId) : IO UInt64 := do
@@ -145,20 +191,50 @@ def readSlotBytes (r : Reactor) (s : SlotId) (len : UInt32) (offset : UInt32 := 
   | .ok bs => return bs
   | .error e => throw (IO.userError e)
 
+/-- Validate that all slots in `slots` are `userOwned` and pairwise distinct before submitting. -/
+private def validateSlotsUserOwned (pool : RegionPool) (slots : List SlotId) : Except String Unit := do
+  let mut seen : List UInt32 := []
+  for s in slots do
+    if seen.contains s.index then
+      throw s!"duplicate pinned slot {s.index} passed to single io_uring op"
+    pool.state.checkUserOwned s
+    seen := s.index :: seen
+
+private def markSlotsInFlight (pool : RegionPool) (slots : List SlotId) (tok : UInt64) :
+    Except String RegionPool := do
+  let mut p := pool
+  for s in slots do
+    p ← p.markInFlight s tok
+  return p
+
+private def reclaimSlotsFromKernel (pool : RegionPool) (slots : List SlotId) (tok : UInt64) :
+    Except String RegionPool := do
+  let mut p := pool
+  for s in slots do
+    p ← p.reclaimFromKernel s tok
+  return p
+
 /--
   Submit a `CoreOp` to the reactor's `CoreEngine`, flushing the SQ ring if needed
   or parking on `submitWaiters` when the CQ admission bound is temporarily full.
   Calls `onToken` once assigned a generational token, and invokes `onDone` with
-  the matching `RawCqe` (after reclaiming `bufferSlot` back to `userOwned`).
+  the matching `RawCqe` (after reclaiming `bufferSlot` and any `extraSlots` back to `userOwned`).
 -/
 partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId)
     (onToken : UInt64 → IO Unit) (onDone : Except IO.Error RawCqe → IO Unit)
-    (sqeFlags : UInt8 := SqeFlags.none) : IO Unit := do
+    (sqeFlags : UInt8 := SqeFlags.none) (extraSlots : List SlotId := []) : IO Unit := do
   let st ← r.state.get
-  -- If SQ is locally full, flush without blocking first to make room
+  let allSlots : List SlotId := bufferSlot.toList ++ extraSlots
+  -- Pre-validate slot ownership BEFORE touching the SQ ring so we never leave an orphaned SQE
+  match validateSlotsUserOwned st.pool allSlots with
+  | .error e =>
+    onDone (.error (IO.userError s!"Reactor submitCoreOp slot check failed: {e}"))
+    return
+  | .ok () => pure ()
+  -- If SQ is locally full, flush without blocking first to make room (respecting SQPOLL)
   let mut engine := st.engine
   if engine.ring.cachedSqFree == 0 then
-    match ← LinuxM.exec r.ring (engine.flush 0) with
+    match ← LinuxM.exec r.ring (engine.flush 0 r.sqpoll) with
     | .ok (_, engine') => engine := engine'
     | .error e =>
       onDone (.error (IO.userError s!"Reactor flush failed: {e}"))
@@ -166,21 +242,24 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId
   -- If CQ admission bound or table is full, park until a CQE is reaped
   if engine.inFlightCount ≥ engine.ring.cqGeometry.cap || engine.ring.cachedSqFree == 0 then
     r.state.modify fun s =>
-      { s with engine := engine, submitWaiters := s.submitWaiters.push (submitCoreOp r op bufferSlot onToken onDone sqeFlags) }
+      { s with
+        engine := engine
+        submitWaiters := s.submitWaiters.push (submitCoreOp r op bufferSlot onToken onDone sqeFlags extraSlots) }
     return
-  -- Wrap completion callback to automatically reclaim pinned slot ownership
-  -- Respects `IORING_CQE_F_MORE` (e.g., `IORING_OP_SEND_ZC`): keeps the pinned slot
+  -- Wrap completion callback to automatically reclaim all pinned slot ownerships.
+  -- Respects `IORING_CQE_F_MORE` (e.g., `IORING_OP_SEND_ZC`): keeps pinned slots
   -- kernel-owned until the final CQE (`!cqe.hasMore`, e.g., `IORING_CQE_F_NOTIF`) arrives!
   let firstCqeRef : IO.Ref (Option RawCqe) ← IO.mkRef none
   let cb : RawCqe → IO Unit := fun cqe => do
     if cqe.hasMore then
       firstCqeRef.set (some cqe)
       return
-    if let some slot := bufferSlot then
+    if !allSlots.isEmpty then
       let reclaimRes : Except String Unit ← r.state.modifyGet fun s =>
-        match s.pool.reclaimFromKernel slot cqe.userData with
-        | .ok pool' => (.ok (), { s with pool := pool' })
-        | .error e  => (.error e, s)
+        let extra' := if extraSlots.isEmpty then s.extraSlots else s.extraSlots.filter (·.1 != cqe.userData)
+        match reclaimSlotsFromKernel s.pool allSlots cqe.userData with
+        | .ok pool' => (.ok (), { s with pool := pool', extraSlots := extra' })
+        | .error e  => (.error e, { s with extraSlots := extra' })
       match reclaimRes with
       | .error e => onDone (.error (IO.userError e)); return
       | .ok () => pure ()
@@ -193,16 +272,16 @@ partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId
     r.state.modify fun s => { s with engine := engine }
     onDone (.error (IO.userError s!"Reactor submitOp failed: {e}"))
   | .ok (tok, engine') =>
-    let mut pool := st.pool
-    if let some slot := bufferSlot then
-      match pool.markInFlight slot tok with
-      | .ok pool' => pool := pool'
+    let markRes : Except String Unit ← r.state.modifyGet fun s =>
+      match markSlotsInFlight s.pool allSlots tok with
+      | .ok pool' =>
+        let extra' := if extraSlots.isEmpty then s.extraSlots else s.extraSlots.push (tok, extraSlots)
+        (.ok (), { s with engine := engine', pool := pool', extraSlots := extra' })
       | .error e =>
-        r.state.modify fun s => { s with engine := engine' }
-        onDone (.error (IO.userError e))
-        return
-    r.state.modify fun s => { s with engine := engine', pool := pool }
-    onToken tok
+        (.error e, { s with engine := engine' })
+    match markRes with
+    | .error e => onDone (.error (IO.userError e))
+    | .ok () => onToken tok
 
 /--
   Atomically submit two consecutive SQEs where `op1` has `IOSQE_IO_LINK` set so the
@@ -215,26 +294,40 @@ partial def submitLinkedPair (r : Reactor)
     (op2 : CoreOp) (slot2 : Option SlotId)
     (onDone : Except IO.Error (RawCqe × RawCqe) → IO Unit) : IO Unit := do
   let st ← r.state.get
+  let bothSlots : List SlotId := slot1.toList ++ slot2.toList
+  -- Pre-validate both slots before pushing op1 so we never leave a dangling IOSQE_IO_LINK
+  match validateSlotsUserOwned st.pool bothSlots with
+  | .error e =>
+    onDone (.error (IO.userError s!"submitLinkedPair slot check failed: {e}"))
+    return
+  | .ok () => pure ()
   let mut engine := st.engine
   if engine.ring.cachedSqFree < 2 then
-    match ← LinuxM.exec r.ring (engine.flush 0) with
+    match ← LinuxM.exec r.ring (engine.flush 0 r.sqpoll) with
     | .ok (_, engine') => engine := engine'
     | .error e => onDone (.error (IO.userError s!"Reactor flush failed: {e}")); return
-  if engine.inFlightCount + 2 > engine.ring.cqGeometry.cap || engine.ring.cachedSqFree < 2 then
+  if engine.inFlightCount + 2 > engine.ring.cqGeometry.cap ||
+      engine.table.freeList.length < 2 ||
+      engine.ring.cachedSqFree < 2 then
     r.state.modify fun s =>
       { s with engine := engine, submitWaiters := s.submitWaiters.push (submitLinkedPair r op1 slot1 flags1 op2 slot2 onDone) }
     return
   let cqe1Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
   let cqe2Ref : IO.Ref (Option RawCqe) ← IO.mkRef none
+  let errRef  : IO.Ref (Option String) ← IO.mkRef none
   let finishIfBoth : IO Unit := do
     if let (some c1, some c2) := (← cqe1Ref.get, ← cqe2Ref.get) then
-      onDone (.ok (c1, c2))
+      match ← errRef.get with
+      | some e => onDone (.error (IO.userError e))
+      | none   => onDone (.ok (c1, c2))
   let reclaim (slot? : Option SlotId) (tok : UInt64) : IO Unit := do
     if let some slot := slot? then
-      r.state.modify fun s =>
+      let res : Except String Unit ← r.state.modifyGet fun s =>
         match s.pool.reclaimFromKernel slot tok with
-        | .ok pool' => { s with pool := pool' }
-        | .error _  => s
+        | .ok pool' => (.ok (), { s with pool := pool' })
+        | .error e  => (.error e, s)
+      if let .error e := res then
+        errRef.modify fun prev => prev.orElse fun _ => some e
   let cb1 : RawCqe → IO Unit := fun cqe => do
     reclaim slot1 cqe.userData
     cqe1Ref.set (some cqe)
@@ -253,12 +346,14 @@ partial def submitLinkedPair (r : Reactor)
       r.state.modify fun s => { s with engine := eng1 }
       onDone (.error (IO.userError s!"submitLinkedPair op2 failed: {e}"))
     | .ok (tok2, eng2) =>
-      let mut pool := st.pool
-      if let some s1 := slot1 then
-        if let .ok p' := pool.markInFlight s1 tok1 then pool := p'
-      if let some s2 := slot2 then
-        if let .ok p' := pool.markInFlight s2 tok2 then pool := p'
-      r.state.modify fun s => { s with engine := eng2, pool := pool }
+      r.state.modify fun s =>
+        let p1 := match slot1 with
+          | some s1 => (s.pool.markInFlight s1 tok1).toOption.getD s.pool
+          | none    => s.pool
+        let p2 := match slot2 with
+          | some s2 => (p1.markInFlight s2 tok2).toOption.getD p1
+          | none    => p1
+        { s with engine := eng2, pool := p2 }
 
 /-- Issue an `IORING_OP_ASYNC_CANCEL` targeting an in-flight token `tok` (best-effort). -/
 def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
@@ -270,17 +365,23 @@ def cancelToken (r : Reactor) (tok : UInt64) : IO Unit := do
     let noopCb : RawCqe → IO Unit := fun _ => pure ()
     let mut engine := st.engine
     if engine.ring.cachedSqFree == 0 then
-      match ← LinuxM.exec r.ring (engine.flush 0) with
+      match ← LinuxM.exec r.ring (engine.flush 0 r.sqpoll) with
       | .ok (_, engine') => engine := engine'
       | .error _ => return
     match ← LinuxM.exec r.ring (engine.submitCancel tok noopCb) with
     | .error _ => pure ()
     | .ok (_, engine') =>
-      let mut pool := st.pool
-      if let some slot := entry.bufferSlot then
-        if let .ok pool' := pool.markCancelling slot tok then
-          pool := pool'
-      r.state.modify fun s => { s with engine := engine', pool := pool }
+      r.state.modify fun s => Id.run do
+        let mut pool := s.pool
+        if let some slot := entry.bufferSlot then
+          if let .ok pool' := pool.markCancelling slot tok then
+            pool := pool'
+        for (t, extras) in s.extraSlots do
+          if t == tok then
+            for es in extras do
+              if let .ok pool' := pool.markCancelling es tok then
+                pool := pool'
+        return { s with engine := engine', pool := pool }
 
 /--
   Submit a multishot `CoreOp` (e.g. `IORING_ACCEPT_MULTISHOT`).
@@ -314,9 +415,27 @@ def run (action : UringM α)
     (setupFlags : UInt32 := SetupFlags.none) : IO α := do
   let sqpoll := (setupFlags &&& SetupFlags.sqpoll) != 0
   let ring ← LinuxRing.openRing entries setupFlags
-  let mut pool ← RegionPool.create bufferSlots bufferSize
-  pool ← pool.register ring
-  let eng0 ← LinuxM.exec ring (CoreEngine.init (α := RawCqe → IO Unit))
+  let pool ←
+    try
+      let p ← RegionPool.create bufferSlots bufferSize
+      (try
+        p.register ring
+      catch e =>
+        p.destroy
+        throw e)
+    catch e =>
+      ring.close
+      throw e
+  let eng0 ←
+    try
+      LinuxM.exec ring (CoreEngine.init (α := RawCqe → IO Unit))
+    catch e =>
+      (try
+        let pUnreg ← pool.unregister ring
+        pUnreg.destroy
+      catch _ => pure ())
+      ring.close
+      throw e
   let stRef ← IO.mkRef ({ engine := eng0, pool := pool } : ReactorState)
   let reactor : Reactor := { ring := ring, state := stRef, sqpoll := sqpoll }
 
@@ -350,11 +469,46 @@ def run (action : UringM α)
             for w in waiters do
               reactor.enqueueReady w
   finally
-    -- Drain any stray in-flight ops before unregistering buffers and closing the ring
+    -- Actively cancel and drain any stray in-flight ops before unregistering/unmapping buffers
+    let stInit ← stRef.get
+    if stInit.engine.inFlightCount > 0 then
+      for i in [:stInit.engine.table.slots.size] do
+        if let some slot := stInit.engine.table.slots[i]? then
+          if let some entry := slot.entry then
+            if !entry.cancelling then
+              reactor.cancelToken (UserData.pack slot.generation (UInt32.ofNat i))
+      let mut drainFuel : Nat := stInit.engine.table.capacity * 4 + 16
+      while drainFuel > 0 do
+        drainFuel := drainFuel - 1
+        let stCur ← stRef.get
+        if stCur.engine.inFlightCount == 0 then
+          drainFuel := 0
+        else
+          match ← LinuxM.exec ring (stCur.engine.flush 1 sqpoll) with
+          | .error _ => drainFuel := 0
+          | .ok (_, eng1) =>
+            match ← LinuxM.exec ring eng1.reapAll with
+            | .error _ => drainFuel := 0
+            | .ok (comps, eng2) =>
+              stRef.modify fun s => Id.run do
+                let mut pool := s.pool
+                let mut extra := s.extraSlots
+                for c in comps do
+                  if !c.cqe.hasMore then
+                    if let some bs := c.entry.bufferSlot then
+                      if let .ok p' := pool.reclaimFromKernel bs c.token then pool := p'
+                    for (t, ex) in extra do
+                      if t == c.token then
+                        for es in ex do
+                          if let .ok p' := pool.reclaimFromKernel es c.token then pool := p'
+                    extra := extra.filter (·.1 != c.token)
+                return { s with engine := eng2, pool := pool, extraSlots := extra }
     let stFinal ← stRef.get
-    if stFinal.engine.inFlightCount == 0 then
-      let poolUnreg ← stFinal.pool.unregister ring
-      poolUnreg.destroy
+    if stFinal.engine.inFlightCount == 0 && stFinal.pool.state.inFlightCount == 0 then
+      try
+        let poolUnreg ← stFinal.pool.unregister ring
+        poolUnreg.destroy
+      catch _ => pure ()
     ring.close
 
   match ← resultRef.get with
@@ -379,19 +533,30 @@ def withSlot (f : SlotId → UringM α) : UringM α := ⟨fun r k =>
       r.releaseSlot slot
       k res⟩
 
+/--
+  Execute `f` with two atomically-allocated pinned buffer slots, releasing both on exit.
+  Avoids nested `withSlot` deadlock when multiple fibers run on a small buffer pool.
+-/
+def withTwoSlots (f : SlotId → SlotId → UringM α) : UringM α := ⟨fun r k =>
+  r.acquireTwoSlots (fun e => k (.error e)) fun s1 s2 =>
+    (f s1 s2).runCont r fun res => do
+      r.releaseSlot s1
+      r.releaseSlot s2
+      k res⟩
+
 /-- Submit a `CoreOp` and suspend the current fiber until its CQE arrives. -/
-def submitOp (op : CoreOp) (bufferSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none) :
-    UringM RawCqe := ⟨fun r k =>
-  r.submitCoreOp op bufferSlot (fun _ => pure ()) k sqeFlags⟩
+def submitOp (op : CoreOp) (bufferSlot : Option SlotId := none) (sqeFlags : UInt8 := SqeFlags.none)
+    (extraSlots : List SlotId := []) : UringM RawCqe := ⟨fun r k =>
+  r.submitCoreOp op bufferSlot (fun _ => pure ()) k sqeFlags extraSlots⟩
 
 /-- Submit a `CoreOp` and assert a non-negative CQE result (retrying `-EINTR` automatically). -/
 partial def submitChecked (op : CoreOp) (bufferSlot : Option SlotId := none)
-    (sqeFlags : UInt8 := SqeFlags.none) : UringM Int32 := do
-  let cqe ← submitOp op bufferSlot sqeFlags
+    (sqeFlags : UInt8 := SqeFlags.none) (extraSlots : List SlotId := []) : UringM Int32 := do
+  let cqe ← submitOp op bufferSlot sqeFlags extraSlots
   if cqe.isOk then
     return cqe.res
   else if cqe.errno? == some Errno.eintr then
-    submitChecked op bufferSlot sqeFlags
+    submitChecked op bufferSlot sqeFlags extraSlots
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
 
@@ -474,8 +639,46 @@ def cancelAll (sw : Switch) : IO Unit := do
   for tok in toks do
     sw.reactor.cancelToken tok
 
+/-- Return `true` if cancellation has been triggered on this switch. -/
+def isCancelling (sw : Switch) : IO Bool := do
+  return (← sw.state.get).cancelling
+
+/-- Record an asynchronous error on this switch and trigger sibling cancellation if first. -/
+def recordError (sw : Switch) (e : IO.Error) : IO Unit := do
+  let shouldCancel ← sw.state.modifyGet fun s =>
+    match s.firstError with
+    | none   => (true, { s with firstError := some e })
+    | some _ => (false, s)
+  if shouldCancel then
+    sw.cancelAll
+
+/--
+  Submit a multishot `CoreOp` bound to `sw`, tracking its generational token in `sw.activeTokens`
+  so `Switch.cancelAll` cancels it automatically on sibling failure or scope abort, and removing
+  it once the final CQE (`!cqe.hasMore`) arrives.
+-/
+def submitMultishot (sw : Switch) (op : CoreOp) (onEvent : RawCqe → IO Unit)
+    (sqeFlags : UInt8 := SqeFlags.none) : IO UInt64 := do
+  if ← sw.isCancelling then
+    throw (IO.userError "Switch is cancelling")
+  let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
+  let wrapped : RawCqe → IO Unit := fun cqe => do
+    if !cqe.hasMore then
+      if let some tok ← tokRef.get then
+        sw.state.modify fun s =>
+          { s with activeTokens := s.activeTokens.filter (· != tok) }
+    onEvent cqe
+  let tok ← sw.reactor.submitMultishot op wrapped sqeFlags
+  tokRef.set (some tok)
+  let cancellingNow ← sw.state.modifyGet fun s =>
+    (s.cancelling, { s with activeTokens := s.activeTokens.push tok })
+  if cancellingNow then
+    sw.reactor.cancelToken tok
+  return tok
+
 /-- Submit a `CoreOp` bound to `sw`: automatically tracked for cancellation on switch abort. -/
-def submitOp (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none) : UringM RawCqe := ⟨fun r k => do
+def submitOp (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none)
+    (extraSlots : List SlotId := []) : UringM RawCqe := ⟨fun r k => do
   let tokRef : IO.Ref (Option UInt64) ← IO.mkRef none
   let onToken : UInt64 → IO Unit := fun tok => do
     tokRef.set (some tok)
@@ -488,15 +691,16 @@ def submitOp (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none) : 
       sw.state.modify fun s =>
         { s with activeTokens := s.activeTokens.filter (· != tok) }
     k res
-  r.submitCoreOp op bufferSlot onToken onDone⟩
+  r.submitCoreOp op bufferSlot onToken onDone SqeFlags.none extraSlots⟩
 
 /-- Submit a `CoreOp` bound to `sw`, retrying `-EINTR` and failing on negative errno. -/
-partial def submitChecked (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none) : UringM Int32 := do
-  let cqe ← sw.submitOp op bufferSlot
+partial def submitChecked (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotId := none)
+    (extraSlots : List SlotId := []) : UringM Int32 := do
+  let cqe ← sw.submitOp op bufferSlot extraSlots
   if cqe.isOk then
     return cqe.res
   else if cqe.errno? == some Errno.eintr then
-    sw.submitChecked op bufferSlot
+    sw.submitChecked op bufferSlot extraSlots
   else
     throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
 
