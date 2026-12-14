@@ -43,9 +43,11 @@ structure ReactorState where
 structure Reactor where
   private mk ::
   /-- Underlying `LinuxRing` owned exclusively by this reactor thread. -/
-  private ring   : LinuxRing
+  private ring     : LinuxRing
   /-- Single-threaded mutable reference to `ReactorState` (zero mutexes). -/
-  private state  : IO.Ref ReactorState
+  private state    : IO.Ref ReactorState
+  /-- OS thread ID (`pthread_self()`) owning this SPSC reactor. -/
+  private ownerTid : UInt64 := 0
   /-- True when the ring was opened with `IORING_SETUP_SQPOLL`. -/
   sqpoll : Bool := false
 
@@ -83,8 +85,16 @@ instance : MonadExcept IO.Error UringM where
 
 namespace Reactor
 
+/-- Verify that the calling OS thread is the exclusive SPSC owner of this `Reactor`. -/
+def assertOwnerThread (r : Reactor) : IO Unit := do
+  if r.ownerTid != 0 then
+    let cur ← Posix.currentThreadId
+    if cur != r.ownerTid then
+      throw (IO.userError "SPSC violation: Reactor accessed from a non-owner OS thread")
+
 /-- Enqueue a runnable continuation on the reactor's ready queue. -/
-def enqueueReady (r : Reactor) (act : IO Unit) : IO Unit :=
+def enqueueReady (r : Reactor) (act : IO Unit) : IO Unit := do
+  r.assertOwnerThread
   r.state.modify fun st => { st with readyQueue := st.readyQueue.push act }
 
 /-- Pop and run all currently runnable fiber steps (returning how many ran). -/
@@ -233,6 +243,11 @@ private def reclaimSlotsFromKernel (pool : RegionPool) (slots : List SlotId) (to
 partial def submitCoreOp (r : Reactor) (op : CoreOp) (bufferSlot : Option SlotId)
     (onToken : UInt64 → IO Unit) (onDone : Except IO.Error RawCqe → IO Unit)
     (sqeFlags : UInt8 := SqeFlags.none) (extraSlots : List SlotId := []) : IO Unit := do
+  try
+    r.assertOwnerThread
+  catch e =>
+    onDone (.error e)
+    return
   let st ← r.state.get
   let allSlots : List SlotId := bufferSlot.toList ++ extraSlots
   -- Pre-validate slot ownership BEFORE touching the SQ ring so we never leave an orphaned SQE
@@ -482,7 +497,8 @@ def run (action : UringM α)
       ring.close
       throw e
   let stRef ← IO.mkRef ({ engine := eng0, pool := pool } : ReactorState)
-  let reactor : Reactor := { ring := ring, state := stRef, sqpoll := sqpoll }
+  let tid ← Posix.currentThreadId
+  let reactor : Reactor := { ring := ring, state := stRef, ownerTid := tid, sqpoll := sqpoll }
 
   let resultRef : IO.Ref (Option (Except IO.Error α)) ← IO.mkRef none
   reactor.enqueueReady (action.runCont reactor fun res => resultRef.set (some res))

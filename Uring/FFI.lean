@@ -256,6 +256,12 @@ private opaque eventfdSignalRaw (fdBits : UInt32) : IO Unit
 /-- Signal an `eventfd` by writing `1 : UInt64`. -/
 def eventfdSignal (fd : Int32) : IO Unit := eventfdSignalRaw fd.toUInt32
 
+@[extern "lean_uring_current_tid"]
+private opaque currentTidRaw (unused : UInt32) : BaseIO UInt64
+
+/-- Return an opaque identifier for the calling OS thread (`pthread_self()` on Linux). -/
+def currentThreadId : BaseIO UInt64 := currentTidRaw 0
+
 end Posix
 
 /-- Validated Linux `io_uring` handle pairing `RawRing` with verified `RingGeometry`. -/

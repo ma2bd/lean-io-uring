@@ -440,15 +440,19 @@ def recvFrom (br : BufferRing) (sock : Socket) : UringM ByteArray := do
     return bs
 
 private structure MultishotStreamState where
-  queue       : Array (UringM Unit) := #[]
-  running     : Bool := false
-  streamEnded : Bool := false
-  streamErr   : Option IO.Error := none
-  tok         : Option UInt64 := none
+  queue     : Array (UringM Unit) := #[]
+  running   : Bool := false
+  armed     : Bool := false
+  paused    : Bool := false
+  eof       : Bool := false
+  streamErr : Option IO.Error := none
+  tok       : Option UInt64 := none
 
-private def runMultishotStream (br : BufferRing) (sock : Socket)
+private def runMultishotStream (br : BufferRing) (sock : Socket) (maxQueued : Nat)
     (handleCqe : RawCqe → IO (Except IO.Error (Option (UringM Unit)))) : UringM Unit := do
   sock.checkOpen
+  let highWater : Nat := max 1 maxQueued
+  let lowWater  : Nat := highWater / 2
   ⟨fun r k => do
     let stateRef : IO.Ref MultishotStreamState ← IO.mkRef {}
     let finishedRef ← IO.mkRef false
@@ -456,27 +460,104 @@ private def runMultishotStream (br : BufferRing) (sock : Socket)
       let first ← finishedRef.modifyGet fun d => (!d, true)
       if first then k res
     let pumpRef : IO.Ref (IO Unit) ← IO.mkRef (pure ())
+    let armRef  : IO.Ref (IO Unit) ← IO.mkRef (pure ())
+
+    let onEvent : RawCqe → IO Unit := fun cqe => do
+      let extracted ← handleCqe cqe
+      let swCancelling ← br.sw.isCancelling
+      let cancelTok? ← stateRef.modifyGet fun s =>
+        let stillArmed := cqe.hasMore
+        let tokNow := if stillArmed then s.tok else none
+        let isBackpressureCancel :=
+          !cqe.isOk && cqe.errno? == some Errno.ecanceled &&
+          s.paused && s.streamErr.isNone && !swCancelling
+        let isEnobufsPause :=
+          !cqe.isOk && cqe.errno? == some Errno.enobufs &&
+          s.streamErr.isNone && !swCancelling
+        let hitEof :=
+          s.eof ||
+          (cqe.isOk && cqe.res == 0) ||
+          (!cqe.isOk && !isBackpressureCancel && !isEnobufsPause) ||
+          (!stillArmed && !s.paused && !isBackpressureCancel && !isEnobufsPause)
+        let paused0 := if isEnobufsPause then true else s.paused
+        match extracted with
+        | .error e =>
+          let err' := s.streamErr.orElse fun _ => some e
+          let tokToCancel := if stillArmed then tokNow else none
+          (tokToCancel, { s with armed := stillArmed, tok := tokNow, eof := true,
+                                 paused := false, streamErr := err', queue := #[] })
+        | .ok none =>
+          (none, { s with armed := stillArmed, tok := tokNow, eof := hitEof, paused := paused0 })
+        | .ok (some act) =>
+          if s.streamErr.isSome then
+            (none, { s with armed := stillArmed, tok := tokNow, eof := hitEof })
+          else
+            let q' := s.queue.push act
+            -- Apply bounded TCP backpressure: cancel multishot recv on THIS socket once
+            -- queued chunks hit `highWater`, letting the kernel TCP window throttle the peer
+            -- without starving sibling sockets sharing `br`.
+            if q'.size ≥ highWater && stillArmed && !paused0 && !hitEof then
+              (tokNow, { s with armed := stillArmed, tok := tokNow, eof := hitEof,
+                                paused := true, queue := q' })
+            else
+              (none, { s with armed := stillArmed, tok := tokNow, eof := hitEof,
+                              paused := paused0, queue := q' })
+      if let some tok := cancelTok? then
+        r.cancelToken tok
+      (← pumpRef.get)
+
+    let arm : IO Unit := do
+      let shouldArm ← stateRef.modifyGet fun s =>
+        if s.armed || s.eof || s.streamErr.isSome then
+          (false, s)
+        else
+          (true, { s with armed := true, paused := false, tok := none })
+      if !shouldArm then return
+      br.sw.submitMultishotCont (.recvMultishot sock.fd br.bgid 0) onEvent fun
+        | .error e => do
+          stateRef.modify fun s =>
+            let err' := s.streamErr.orElse fun _ => some e
+            { s with armed := false, tok := none, eof := true, paused := false, streamErr := err' }
+          (← pumpRef.get)
+        | .ok tok => do
+          let needCancel ← stateRef.modifyGet fun s =>
+            if !s.armed then
+              (true, s)
+            else
+              ((s.streamErr.isSome || s.paused), { s with tok := some tok })
+          if needCancel then
+            r.cancelToken tok
+
     let pump : IO Unit := do
-      let step ← stateRef.modifyGet fun s =>
+      let swCancelling ← br.sw.isCancelling
+      let (step, shouldRearm) ← stateRef.modifyGet fun s =>
         if s.running then
-          (Sum.inl none, s)
+          ((Sum.inl none, false), s)
         else
           match s.streamErr with
           | some e =>
-            if s.streamEnded then
-              (Sum.inl (some (.error e)), { s with queue := #[] })
+            if !s.armed then
+              ((Sum.inl (some (.error e)), false), { s with queue := #[] })
             else
-              (Sum.inl none, { s with queue := #[] })
+              ((Sum.inl none, false), { s with queue := #[] })
           | none =>
             match s.queue[0]? with
             | some act =>
               let rest := s.queue.extract 1 s.queue.size
-              (Sum.inr act, { s with queue := rest, running := true })
+              let rearm := s.paused && !s.armed && !s.eof && !swCancelling && rest.size ≤ lowWater
+              ((Sum.inr act, rearm), { s with queue := rest, running := true })
             | none =>
-              if s.streamEnded then
-                (Sum.inl (some (.ok ())), s)
+              if s.paused && !s.armed && !s.eof then
+                if swCancelling then
+                  ((Sum.inl (some (.ok ())), false), { s with paused := false, eof := true })
+                else
+                  ((Sum.inl none, true), s)
+              else if !s.armed && s.eof then
+                ((Sum.inl (some (.ok ())), false), s)
               else
-                (Sum.inl none, s)
+                ((Sum.inl none, false), s)
+      if shouldRearm then
+        (← armRef.get)
       match step with
       | .inl none => pure ()
       | .inl (some res) => completeOnce res
@@ -487,50 +568,28 @@ private def runMultishotStream (br : BufferRing) (sock : Socket)
             | .ok () => (none, { s with running := false })
             | .error e =>
               let err' := s.streamErr.orElse fun _ => some e
-              (s.tok, { s with running := false, queue := #[], streamErr := err' })
+              let tokToCancel := if s.armed then s.tok else none
+              (tokToCancel, { s with running := false, queue := #[], paused := false, streamErr := err' })
           if let some tok := cancelTok? then
             r.cancelToken tok
           let nextPump ← pumpRef.get
           r.enqueueReady nextPump
+
+    armRef.set arm
     pumpRef.set pump
-    let onEvent : RawCqe → IO Unit := fun cqe => do
-      let extracted ← handleCqe cqe
-      let cancelTok? ← stateRef.modifyGet fun s =>
-        let ended' := s.streamEnded || !cqe.hasMore
-        match extracted with
-        | .error e =>
-          let err' := s.streamErr.orElse fun _ => some e
-          let tokToCancel := if !ended' then s.tok else none
-          (tokToCancel, { s with streamEnded := ended', streamErr := err', queue := #[] })
-        | .ok none =>
-          (none, { s with streamEnded := ended' })
-        | .ok (some act) =>
-          if s.streamErr.isSome then
-            (none, { s with streamEnded := ended' })
-          else
-            (none, { s with streamEnded := ended', queue := s.queue.push act })
-      if let some tok := cancelTok? then
-        r.cancelToken tok
-      pump
-    br.sw.submitMultishotCont (.recvMultishot sock.fd br.bgid 0) onEvent fun
-      | .error e => completeOnce (.error e)
-      | .ok tok => do
-        let needCancel ← stateRef.modifyGet fun s =>
-          (s.streamErr.isSome && !s.streamEnded, { s with tok := some tok })
-        if needCancel then
-          r.cancelToken tok⟩
+    arm⟩
 
 /--
   Arm a single multishot `IORING_OP_RECV` (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`)
   streaming incoming chunks from `sock` via provided buffer ring `br` with zero per-request
   SQE submission. Recycles each kernel-selected buffer ID immediately and executes `onChunk`
-  strictly sequentially in FIFO order (draining all pending callbacks before returning on EOF).
-  If `onChunk` throws, cancels only this socket's multishot recv and propagates the error to
-  the caller without aborting unrelated fibers sharing `br.sw`.
+  strictly sequentially in FIFO order, applying bounded TCP backpressure once `maxQueued`
+  chunks are buffered (pausing and automatically re-arming once the consumer catches up).
+  Callback errors cancel only this socket's multishot recv without aborting `br.sw`.
 -/
-def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → UringM Unit) :
-    UringM Unit :=
-  runMultishotStream br sock fun cqe => do
+def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → UringM Unit)
+    (maxQueued : Nat := 64) : UringM Unit :=
+  runMultishotStream br sock maxQueued fun cqe => do
     if cqe.isOk then
       let n := cqe.res.toNatClampNeg
       if n == 0 then
@@ -552,13 +611,13 @@ def recvMultishot (br : BufferRing) (sock : Socket) (onChunk : ByteArray → Uri
 
 /--
   Zero-copy multishot `IORING_OP_RECV` variant: recycles each kernel-selected buffer ID
-  immediately and executes `onBytes n` strictly sequentially in FIFO order without copying the
-  payload into Lean's heap. Drains in-flight callbacks before returning and isolates callback
+  immediately and executes `onBytes n` strictly sequentially in FIFO order with bounded
+  `maxQueued` backpressure. Drains in-flight callbacks before returning and isolates callback
   errors to this connection rather than aborting `br.sw`.
 -/
-def recvMultishotCount (br : BufferRing) (sock : Socket) (onBytes : Nat → UringM Unit) :
-    UringM Unit :=
-  runMultishotStream br sock fun cqe => do
+def recvMultishotCount (br : BufferRing) (sock : Socket) (onBytes : Nat → UringM Unit)
+    (maxQueued : Nat := 64) : UringM Unit :=
+  runMultishotStream br sock maxQueued fun cqe => do
     if let some bid := cqe.bufferId? then
       RawBufferRing.recycle br.raw bid
     if cqe.isOk then

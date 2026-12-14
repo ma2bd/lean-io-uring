@@ -41,6 +41,7 @@ extern Uring.RawRing.unregisterBuffers
 extern Uring.RawRing.unregisterFiles
 extern Uring.RawRing.writeSqeRaw
 extern _private.Uring.FFI.0.Uring.Posix.closeFdRaw
+extern _private.Uring.FFI.0.Uring.Posix.currentTidRaw
 extern _private.Uring.FFI.0.Uring.Posix.encodeSockaddrRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdCreateRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdSignalRaw

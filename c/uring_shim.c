@@ -70,6 +70,7 @@ static inline int sys_io_uring_register(int fd, unsigned opcode,
 typedef struct {
     int ring_fd;
     _Atomic bool closed;
+    pthread_t owner_tid;
 
     void *sq_ring_ptr;
     size_t sq_ring_sz;
@@ -101,6 +102,10 @@ static pthread_once_t g_raw_ring_once = PTHREAD_ONCE_INIT;
 
 static inline bool ring_is_closed(const raw_ring_t *r) {
     return !r || atomic_load_explicit(&r->closed, memory_order_acquire);
+}
+
+static inline bool ring_is_owner(const raw_ring_t *r) {
+    return r && pthread_equal(r->owner_tid, pthread_self());
 }
 
 static void raw_ring_unmap_and_close(raw_ring_t *r) {
@@ -184,6 +189,7 @@ LEAN_EXPORT lean_obj_res lean_uring_setup(uint32_t entries, uint32_t flags) {
     }
     r->ring_fd = fd;
     atomic_init(&r->closed, false);
+    r->owner_tid = pthread_self();
     r->features = p.features;
     r->no_sqarray = want_no_sqarray;
 
@@ -289,7 +295,7 @@ LEAN_EXPORT uint32_t lean_uring_sq_load_head_acquire(b_lean_obj_arg ring_obj) {
 
 LEAN_EXPORT lean_obj_res lean_uring_sq_store_tail_release(b_lean_obj_arg ring_obj, uint32_t val) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (ring_is_closed(r) || !r->sq_tail) return lean_box(0);
+    if (ring_is_closed(r) || !ring_is_owner(r) || !r->sq_tail) return lean_box(0);
     atomic_store_explicit(r->sq_tail, val, memory_order_release);
     return lean_box(0);
 }
@@ -316,7 +322,7 @@ LEAN_EXPORT uint32_t lean_uring_cq_load_tail_acquire(b_lean_obj_arg ring_obj) {
 
 LEAN_EXPORT lean_obj_res lean_uring_cq_store_head_release(b_lean_obj_arg ring_obj, uint32_t val) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (ring_is_closed(r) || !r->cq_head) return lean_box(0);
+    if (ring_is_closed(r) || !ring_is_owner(r) || !r->cq_head) return lean_box(0);
     atomic_store_explicit(r->cq_head, val, memory_order_release);
     return lean_box(0);
 }
@@ -337,7 +343,7 @@ LEAN_EXPORT lean_obj_res lean_uring_write_sqe(
     uint32_t file_index
 ) {
     raw_ring_t *r = unbox_ring(ring_obj);
-    if (ring_is_closed(r) || !r->sqes) return lean_box(0);
+    if (ring_is_closed(r) || !ring_is_owner(r) || !r->sqes) return lean_box(0);
     struct io_uring_sqe *sqe = &r->sqes[slot_idx & r->sq_mask];
     memset(sqe, 0, sizeof(*sqe));
     sqe->opcode     = opcode;
@@ -381,6 +387,10 @@ LEAN_EXPORT lean_obj_res lean_uring_enter(
     raw_ring_t *r = unbox_ring(ring_obj);
     if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
+    }
+    if (!ring_is_owner(r)) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("SPSC violation: io_uring_enter called from non-owner OS thread")));
     }
     int ret;
     do {
@@ -546,6 +556,10 @@ LEAN_EXPORT lean_obj_res lean_uring_unregister_buffers(b_lean_obj_arg ring_obj) 
     if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
+    if (!ring_is_owner(r)) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("SPSC violation: io_uring_enter called from non-owner OS thread")));
+    }
     int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
     if (ret < 0) {
         int err = errno;
@@ -562,6 +576,10 @@ LEAN_EXPORT lean_obj_res lean_uring_register_files(
     raw_ring_t *r = unbox_ring(ring_obj);
     if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
+    }
+    if (!ring_is_owner(r)) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("SPSC violation: io_uring_enter called from non-owner OS thread")));
     }
     size_t n = lean_array_size(fd_arr_obj);
     if (n == 0) {
@@ -588,6 +606,10 @@ LEAN_EXPORT lean_obj_res lean_uring_unregister_files(b_lean_obj_arg ring_obj) {
     if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
     }
+    if (!ring_is_owner(r)) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("SPSC violation: io_uring_enter called from non-owner OS thread")));
+    }
     int ret = sys_io_uring_register(r->ring_fd, IORING_UNREGISTER_FILES, NULL, 0);
     if (ret < 0) {
         int err = errno;
@@ -605,6 +627,10 @@ LEAN_EXPORT lean_obj_res lean_uring_register_file_alloc_range(
     raw_ring_t *r = unbox_ring(ring_obj);
     if (ring_is_closed(r)) {
         return lean_io_result_mk_error(lean_decode_io_error(EBADF, NULL));
+    }
+    if (!ring_is_owner(r)) {
+        return lean_io_result_mk_error(
+            lean_mk_io_user_error(lean_mk_string("SPSC violation: io_uring_enter called from non-owner OS thread")));
     }
     struct io_uring_file_index_range range;
     memset(&range, 0, sizeof(range));
@@ -1084,6 +1110,11 @@ LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd_bits) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+LEAN_EXPORT uint64_t lean_uring_current_tid(uint32_t unused) {
+    (void)unused;
+    return (uint64_t)(uintptr_t)pthread_self();
+}
+
 #else /* Non-Linux stub (allows Lean library & proofs to compile on macOS) */
 
 static lean_obj_res linux_only_err(void) {
@@ -1158,5 +1189,6 @@ LEAN_EXPORT lean_obj_res lean_uring_encode_sockaddr(b_lean_obj_arg h, uint16_t p
 LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t p) { (void)p; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd) { (void)fd; return linux_only_err(); }
+LEAN_EXPORT uint64_t lean_uring_current_tid(uint32_t u) { (void)u; return 0; }
 
 #endif
