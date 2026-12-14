@@ -57,8 +57,10 @@ inductive ReactorOpTag where
   | connectPeer (peerId : UInt64) (fd : Int32) (slot : SlotId)
   /-- `IORING_OP_TIMEOUT` driving periodic consensus/heartbeat/lease ticks. -/
   | tickTimeout (slot : SlotId)
-  /-- `IORING_OP_READ` on Linux `signalfd(2)` for graceful `SIGINT`/`SIGTERM` shutdown. -/
+  /-- `IORING_OP_READ` on shutdown eventfd/signalfd for graceful `SIGINT`/`SIGTERM` shutdown. -/
   | signalRead (slot : SlotId)
+  /-- `IORING_OP_READ` (8 bytes) on an optional caller-supplied external wakeup `eventfd`. -/
+  | wakeRead (slot : SlotId)
   /-- `IORING_OP_WRITE_FIXED` (`IOSQE_IO_LINK` or single-SQE `O_DIRECT|O_DSYNC`) for batch `batchId`. -/
   | walWrite (batchId : UInt64) (slot : SlotId)
   /-- Linked `IORING_OP_FSYNC` (`FsyncFlags.datasync`) for group-commit batch `batchId`. -/
@@ -369,13 +371,27 @@ def submitTickTimeout {m : Type → Type} [Monad m] [RingMem m]
     | .error e => return .error e
     | .ok reg' => return .ok (tok, { st with engine := eng', txRegion := reg' })
 
-/-- Enqueue `IORING_OP_READ` (128 bytes for `struct signalfd_siginfo`) on Linux `signalfd(2)`
+/-- Enqueue `IORING_OP_READ` (128 bytes; accepts both 8B `eventfd` and 128B `signalfd_siginfo`)
 into `txRegion` `slot` for graceful `SIGINT`/`SIGTERM` shutdown on the same ring. -/
 def submitSignalRead {m : Type → Type} [Monad m] [RingMem m]
     (st : UringReactorState) (sigFd : Int32) (slot : SlotId) (bufAddr : UInt64) :
     m (Except String (UInt64 × UringReactorState)) := do
   let op : CoreOp := .read sigFd bufAddr 128 0
   let tag := ReactorOpTag.signalRead slot
+  match ← st.engine.submitOp op tag (some slot) SqeFlags.none with
+  | .error e => return .error e
+  | .ok (tok, eng') =>
+    match st.txRegion.markInFlight slot tok with
+    | .error e => return .error e
+    | .ok reg' => return .ok (tok, { st with engine := eng', txRegion := reg' })
+
+/-- Enqueue `IORING_OP_READ` (8 bytes) on an optional caller-supplied external wakeup `eventfd`
+into `txRegion` `slot` so peer/worker threads wake the reactor immediately with zero poll delay. -/
+def submitWakeRead {m : Type → Type} [Monad m] [RingMem m]
+    (st : UringReactorState) (wakeFd : Int32) (slot : SlotId) (bufAddr : UInt64) :
+    m (Except String (UInt64 × UringReactorState)) := do
+  let op : CoreOp := .read wakeFd bufAddr 8 0
+  let tag := ReactorOpTag.wakeRead slot
   match ← st.engine.submitOp op tag (some slot) SqeFlags.none with
   | .error e => return .error e
   | .ok (tok, eng') =>
@@ -474,7 +490,7 @@ def reapOneEvent {m : Type → Type} [Monad m] [RingMem m]
         | .ok reg2 =>
           let shut := st1.shutdownReq || comp.cqe.res ≥ 0
           return .ok (some (comp, none, { st1 with txRegion := reg2, shutdownReq := shut }))
-    | .sendSock _ _ _ slot | .connectPeer _ _ slot | .tickTimeout slot =>
+    | .sendSock _ _ _ slot | .connectPeer _ _ slot | .tickTimeout slot | .wakeRead slot =>
       match st1.txRegion.reclaimFromKernel slot comp.token with
       | .error e => return .error e
       | .ok reg1 =>
@@ -522,7 +538,7 @@ def reapOneEventLinear {m : Type → Type} [Monad m] [RingMem m]
           let shut := shutdownReq || comp.cqe.res ≥ 0
           return .ok (some (comp, none),
             { engine := eng', walRegion, txRegion := reg2, wal, shutdownReq := shut })
-    | .sendSock _ _ _ slot | .connectPeer _ _ slot | .tickTimeout slot =>
+    | .sendSock _ _ _ slot | .connectPeer _ _ slot | .tickTimeout slot | .wakeRead slot =>
       match txRegion.reclaimFromKernel slot comp.token with
       | .error e => return .error e
       | .ok reg1 =>

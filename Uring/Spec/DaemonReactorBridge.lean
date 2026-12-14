@@ -376,7 +376,7 @@ theorem reactor_submitTickTimeout_preserves_inv {sqG cqG : RingGeometry}
         rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
         exact ⟨reactor_submitOp_preserves_inv hInv.sysInv hS, hInv.txRegInv.markInFlight hM⟩
 
-/-- `submitSignalRead` (`signalfd` `IORING_OP_READ` from `txRegion`) preserves `ReactorSystemInv`. -/
+/-- `submitSignalRead` (`SIGTERM`/`SIGINT` `IORING_OP_READ` from `txRegion`) preserves `ReactorSystemInv`. -/
 theorem reactor_submitSignalRead_preserves_inv {sqG cqG : RingGeometry}
     {st st' : UringReactorState} {exec exec' : RAExecState sqG cqG}
     {sigFd : Int32} {slot : SlotId} {bufAddr : UInt64} {tok : UInt64}
@@ -388,6 +388,33 @@ theorem reactor_submitSignalRead_preserves_inv {sqG cqG : RingGeometry}
   simp only [bind, StateT.bind, Bind.bind, pure, StateT.run] at h
   cases hS : (st.engine.submitOp (m := RAExecM sqG cqG)
       (.read sigFd bufAddr 128 0) (.signalRead slot) (some slot) SqeFlags.none) exec with
+  | mk r1 ex1 =>
+    rw [hS] at h
+    cases r1 with
+    | error e => simp only [StateT.pure, Pure.pure] at h; cases h
+    | ok p1 =>
+      rcases p1 with ⟨t1, eng1⟩
+      dsimp only at h
+      cases hM : st.txRegion.markInFlight slot t1 with
+      | error e => simp only [hM, StateT.pure, Pure.pure] at h; cases h
+      | ok reg' =>
+        simp only [hM, StateT.pure, Pure.pure] at h
+        rcases Prod.mk.inj h with ⟨hOk, rfl⟩
+        rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
+        exact ⟨reactor_submitOp_preserves_inv hInv.sysInv hS, hInv.txRegInv.markInFlight hM⟩
+
+/-- `submitWakeRead` (external `eventfd` `IORING_OP_READ` from `txRegion`) preserves `ReactorSystemInv`. -/
+theorem reactor_submitWakeRead_preserves_inv {sqG cqG : RingGeometry}
+    {st st' : UringReactorState} {exec exec' : RAExecState sqG cqG}
+    {wakeFd : Int32} {slot : SlotId} {bufAddr : UInt64} {tok : UInt64}
+    (hInv : ReactorSystemInv st exec)
+    (h : (st.submitWakeRead (m := RAExecM sqG cqG) wakeFd slot bufAddr).run exec =
+         (.ok (tok, st'), exec')) :
+    ReactorSystemInv st' exec' := by
+  unfold UringReactorState.submitWakeRead at h
+  simp only [bind, StateT.bind, Bind.bind, pure, StateT.run] at h
+  cases hS : (st.engine.submitOp (m := RAExecM sqG cqG)
+      (.read wakeFd bufAddr 8 0) (.wakeRead slot) (some slot) SqeFlags.none) exec with
   | mk r1 ex1 =>
     rw [hS] at h
     cases r1 with
@@ -609,7 +636,7 @@ theorem reactor_reapOneEvent_preserves_inv {sqG cqG : RingGeometry}
               rcases Prod.mk.inj (Option.some.inj (Except.ok.inj hOk)) with ⟨_, hP2⟩
               rcases Prod.mk.inj hP2 with ⟨_, rfl⟩
               exact ⟨hSysReap, hTxReap slot reg1 reg2 hRec hRel⟩
-        | sendSock _ _ _ slot | connectPeer _ _ slot | tickTimeout slot =>
+        | sendSock _ _ _ slot | connectPeer _ _ slot | tickTimeout slot | wakeRead slot =>
           simp only [hPay] at h
           cases hRec : st.txRegion.reclaimFromKernel slot c.token with
           | error e => simp only [hRec, StateT.pure, Pure.pure] at h; cases h
@@ -730,7 +757,7 @@ theorem reactor_reapOneEventLinear_preserves_inv {sqG cqG : RingGeometry}
                   rcases Prod.mk.inj h with ⟨hOk, rfl⟩
                   rcases Prod.mk.inj (Except.ok.inj hOk) with ⟨_, rfl⟩
                   exact ⟨none, rfl, rfl⟩
-            | sendSock _ _ _ slot | connectPeer _ _ slot | tickTimeout slot =>
+            | sendSock _ _ _ slot | connectPeer _ _ slot | tickTimeout slot | wakeRead slot =>
               simp only [hPay] at h ⊢
               cases hRec : txRegion.reclaimFromKernel slot comp.token with
               | error e => simp [hRec, StateT.pure, Pure.pure] at h; cases h

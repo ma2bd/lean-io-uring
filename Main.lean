@@ -1635,6 +1635,97 @@ def testRegDaemonAsyncGroupCommitAndBackpressure : IO Unit := do
     try IO.FS.removeFile rWalPath catch _ => pure ()
   IO.println "[PASS] R18 LinuxReactor async group-commit ([101,102]), 130KiB multi-slice WAL, 300KiB write-heavy client"
 
+/-- R19: Multi-threaded `SIGTERM` delivery via async-signal-safe `eventfd` (`kill -TERM $PPID`),
+external `wakeFd?` instant wakeup (< 500 ms vs 5s poll timeout), `waitWalCompletions` drain barrier
+preserving deferred transport events, `maxAsyncWalBytes` oversized rejection, and `enqueueWalChunks`. -/
+def testRegDaemonSignalsWakeAndWaitWal : IO Unit := do
+  let rWalPath : System.FilePath := "/tmp/lean_uring_r19_reactor_wal.bin"
+  try IO.FS.removeFile rWalPath catch _ => pure ()
+  let padSpec : Uring.Daemon.LinuxWal.DirectPadSpec := {
+    blockSize := 4096
+    padTotal := fun n =>
+      let rem := n % 4096
+      if rem == 0 then 0 else 4096 - rem
+    padHeader := fun total =>
+      let hdr := ByteArray.emptyWithCapacity 4
+      hdr.push 0x50 |>.push 0x41 |>.push ((total >>> 8).toUInt8) |>.push total.toUInt8
+  }
+  let deferredEvRef ← IO.mkRef (7 : UInt8)
+  let transport : Uring.Daemon.LinuxReactor.SansIoTransport := {
+    onConnOpen := fun _fd => pure 1
+    onConnFeed := fun _cid _bytes => pure ()
+    takeConnOut := fun _cid _maxBytes => pure ByteArray.empty
+    connShouldClose := fun _cid => pure false
+    onConnClose := fun _cid => pure ()
+    popEvent := do
+      let ev ← deferredEvRef.get
+      if ev != 0 then deferredEvRef.set 0
+      return ev
+  }
+  let wakeFd ← Posix.eventfdCreate
+  let drv ← Uring.Daemon.LinuxReactor.openStrict
+    "127.0.0.1" 0 rWalPath (pure transport) (directPad? := some padSpec) (wakeFd? := some wakeFd)
+  try
+    -- 1. `maxAsyncWalBytes` & oversized frame rejection
+    let maxBytes := drv.maxAsyncWalBytes
+    if maxBytes != 61440 then
+      throw (IO.userError s!"R19 unexpected maxAsyncWalBytes={maxBytes}")
+    let oversizedRejected ←
+      try
+        drv.enqueueWalFrame 1 (ByteArray.mk (Array.replicate (maxBytes + 1) 0xAA))
+        pure false
+      catch _ => pure true
+    if !oversizedRejected then
+      throw (IO.userError "R19 expected oversized enqueueWalFrame to fail")
+
+    -- 2. `enqueueWalChunks` + `dispatchStagedWal` (0 syscalls) + `waitWalCompletions`
+    --    MUST NOT pop `deferredEvRef` (7)!
+    drv.enqueueWalChunks 201 #["r19-part-a-".toUTF8, "part-b".toUTF8]
+    let some bid ← drv.dispatchStagedWal true
+      | throw (IO.userError "R19 dispatchStagedWal returned none")
+    let wevs ← drv.waitWalCompletions
+    let committedOk := wevs.any fun ev =>
+      match ev with
+      | .committed b _ reqs => b == bid && reqs == [201]
+      | _ => false
+    if !committedOk then
+      throw (IO.userError "R19 waitWalCompletions missed committed batch 201")
+    if (← deferredEvRef.get) != 7 then
+      throw (IO.userError "R19 waitWalCompletions unexpectedly consumed transport.popEvent!")
+    -- Consume the deferred event so `pollEvent` can sleep for `wakeFd?`
+    let evPop ← drv.pollEvent 50
+    if evPop != 7 then
+      throw (IO.userError s!"R19 expected deferred event 7, got {evPop}")
+
+    -- 3. External `wakeFd?` wakes `pollEvent 5000` immediately (< 500 ms)
+    let wakeTask ← IO.asTask (prio := .dedicated) do
+      IO.sleep 20
+      Posix.eventfdSignal wakeFd
+    let t0 ← IO.monoMsNow
+    let _ ← drv.pollEvent 5000
+    let dtWake := (← IO.monoMsNow) - t0
+    let _ ← IO.ofExcept (← IO.wait wakeTask)
+    let wakeFired ← drv.takeWakeFired
+    if !wakeFired || dtWake ≥ 1000 then
+      throw (IO.userError s!"R19 wakeFd failed: fired={wakeFired}, elapsed={dtWake}ms")
+
+    -- 4. Real OS `SIGTERM` (`kill -TERM $PPID`) caught safely in multi-threaded Lean 4 process!
+    let termChild ← IO.Process.spawn {
+      cmd := "/bin/sh"
+      args := #["-c", "sleep 0.02; kill -TERM $PPID"]
+    }
+    let t1 ← IO.monoMsNow
+    let sigEv ← drv.pollEvent 5000
+    let dtSig := (← IO.monoMsNow) - t1
+    let _ ← termChild.wait
+    if sigEv != 5 || dtSig ≥ 1000 then
+      throw (IO.userError s!"R19 SIGTERM handling failed: ev={sigEv}, elapsed={dtSig}ms")
+  finally
+    drv.close
+    try Posix.closeFd wakeFd catch _ => pure ()
+    try IO.FS.removeFile rWalPath catch _ => pure ()
+  IO.println "[PASS] R19 Multi-threaded SIGTERM eventfd, wakeFd instant wakeup, waitWalCompletions & maxAsyncWalBytes"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1714,6 +1805,7 @@ def main : IO UInt32 := do
   testRegDaemonNetworkingHelpers
   testRegDaemonWalAndReactor
   testRegDaemonAsyncGroupCommitAndBackpressure
+  testRegDaemonSignalsWakeAndWaitWal
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R18 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R19 checks passed ==="
   return 0

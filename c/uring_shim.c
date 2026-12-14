@@ -37,7 +37,6 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1165,24 +1164,66 @@ LEAN_EXPORT lean_obj_res lean_uring_ignore_sigpipe(uint32_t unused) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Block SIGTERM and SIGINT on the calling thread and return a non-blocking, close-on-exec
- * Linux signalfd(2) suitable for asynchronous `IORING_OP_READ` (128B `struct signalfd_siginfo`). */
+/* Process-wide async-signal-safe eventfd woken by SIGTERM / SIGINT from ANY OS thread
+ * (including Lean 4 runtime background worker threads spawned before `main`). */
+static _Atomic int g_term_eventfd = -1;
+static pthread_mutex_t g_term_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_term_installed = false;
+
+static void lean_uring_term_signal_handler(int sig) {
+    (void)sig;
+    int fd = atomic_load_explicit(&g_term_eventfd, memory_order_relaxed);
+    if (fd >= 0) {
+        int saved_errno = errno;
+        uint64_t one = 1;
+        ssize_t r = write(fd, &one, sizeof(one));
+        (void)r;
+        errno = saved_errno;
+    }
+}
+
+/* Install an async-signal-safe SIGTERM/SIGINT handler that wakes an internal eventfd and
+ * return a close-on-exec dup'd fd suitable for `IORING_OP_READ` (8B or 128B buffer).
+ * Unlike signalfd(2)+pthread_sigmask, this works reliably even when Lean 4's runtime has
+ * already spawned background worker threads before `main`. */
 LEAN_EXPORT lean_obj_res lean_uring_signalfd_term_int(uint32_t unused) {
     (void)unused;
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGTERM);
-    sigaddset(&mask, SIGINT);
-    int rc = pthread_sigmask(SIG_BLOCK, &mask, NULL);
-    if (rc != 0) {
-        return lean_io_result_mk_error(lean_decode_io_error(rc, NULL));
+    pthread_mutex_lock(&g_term_lock);
+    int master_fd = atomic_load_explicit(&g_term_eventfd, memory_order_relaxed);
+    if (master_fd < 0) {
+        master_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (master_fd < 0) {
+            int err = errno;
+            pthread_mutex_unlock(&g_term_lock);
+            return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+        }
+        atomic_store_explicit(&g_term_eventfd, master_fd, memory_order_release);
     }
-    int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (fd < 0) {
+    if (!g_term_installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = lean_uring_term_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        if (sigaction(SIGTERM, &sa, NULL) < 0 || sigaction(SIGINT, &sa, NULL) < 0) {
+            int err = errno;
+            pthread_mutex_unlock(&g_term_lock);
+            return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+        }
+        g_term_installed = true;
+    }
+    /* Drain any stale count so a freshly created reactor starts clean. */
+    uint64_t stale = 0;
+    ssize_t dr = read(master_fd, &stale, sizeof(stale));
+    (void)dr;
+    int dup_fd = fcntl(master_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
         int err = errno;
+        pthread_mutex_unlock(&g_term_lock);
         return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
     }
-    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+    pthread_mutex_unlock(&g_term_lock);
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)dup_fd));
 }
 
 #else /* Non-Linux stub (allows Lean library & proofs to compile on macOS) */

@@ -291,9 +291,10 @@ def ignoreSigpipe : IO Unit := ignoreSigpipeRaw 0
 @[extern "lean_uring_signalfd_term_int"]
 private opaque signalfdTermIntRaw (unused : UInt32) : IO UInt32
 
-/-- Block `SIGTERM` and `SIGINT` on the calling thread and return a non-blocking, close-on-exec
-    Linux `signalfd(2)` suitable for arming `IORING_OP_READ` (128-byte `signalfd_siginfo`) in an
-    `io_uring` event loop for graceful shutdown. -/
+/-- Install an async-signal-safe `SIGTERM`/`SIGINT` `sigaction` handler backed by an internal
+    Linux `eventfd` and return a close-on-exec duplicate descriptor suitable for arming
+    `IORING_OP_READ` (`≥ 8` bytes) in an `io_uring` event loop. Safe even when Lean 4's runtime
+    has already spawned background worker threads before `main`. -/
 def signalfdTermInt : IO Int32 := do
   return (← signalfdTermIntRaw 0).toInt32
 
