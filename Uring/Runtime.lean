@@ -537,7 +537,7 @@ def run (action : UringM α)
         if let some slot := stInit.engine.table.slots[i]? then
           if let some entry := slot.entry then
             if !entry.cancelling then
-              reactor.cancelToken (UserData.pack slot.generation (UInt32.ofNat i))
+              reactor.cancelToken (UserData.pack slot.generation (UInt16.ofNat i))
       let mut drainFuel : Nat := stInit.engine.table.capacity * 4 + 16
       while drainFuel > 0 do
         drainFuel := drainFuel - 1

@@ -374,80 +374,79 @@ theorem T7_drain_terminates (rs : RegionState) (hBound : rs.states.size ≤ UInt
 
 /-! ### Part B: `InFlightTable` Round-Trip & Generational ABA Rejection (T5e–T5f) -/
 
-/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the lower 32-bit `slotIdx`. -/
-theorem userData_pack_slotIndex (g idx : UInt32) :
+/-- Helper: `UserData.genMask.toNat = 2^48 - 1`. -/
+private theorem genMask_toNat : UserData.genMask.toNat = 2 ^ 48 - 1 := by decide
+
+/-- Helper: `(g &&& UserData.genMask).toNat = g.toNat % 2^48`. -/
+private theorem and_genMask_toNat (g : UInt64) :
+    (g &&& UserData.genMask).toNat = g.toNat % 2 ^ 48 := by
+  rw [UInt64.toNat_and, genMask_toNat, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- Masking a generation already `< UserData.genLimit` (`2^48`) is the identity. -/
+theorem genMask_eq_self {g : UInt64} (h : g.toNat < UserData.genLimit) :
+    g &&& UserData.genMask = g := by
+  apply UInt64.toNat_inj.mp
+  rw [and_genMask_toNat]
+  exact Nat.mod_eq_of_lt h
+
+/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the lower 16-bit `slotIdx`. -/
+theorem userData_pack_slotIndex (g : UInt64) (idx : UInt16) :
     UserData.slotIndex (UserData.pack g idx) = idx := by
-  apply UInt32.toNat_inj.mp
+  apply UInt16.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro k
   unfold UserData.slotIndex UserData.pack
-  have hg : g.toNat < 2 ^ 32 := g.toNat_lt
-  have hi : idx.toNat < 2 ^ 32 := idx.toNat_lt
-  have hShift : (g.toUInt64 <<< 32).toNat = g.toNat <<< 32 := by
-    rw [UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64]
-    have hMod : (32 : UInt64).toNat % 64 = 32 := by decide
+  have hMask : (g &&& UserData.genMask).toNat < 2 ^ 48 := by
+    rw [and_genMask_toNat]; exact Nat.mod_lt _ (by decide)
+  have hi : idx.toNat < 2 ^ 16 := idx.toNat_lt
+  have hShift : ((g &&& UserData.genMask) <<< 16).toNat = (g &&& UserData.genMask).toNat <<< 16 := by
+    rw [UInt64.toNat_shiftLeft]
+    have hMod : (16 : UInt64).toNat % 64 = 16 := by decide
     rw [hMod]
-    have hLt : g.toNat <<< 32 < 2 ^ 64 := by
+    have hLt : (g &&& UserData.genMask).toNat <<< 16 < 2 ^ 64 := by
       rw [Nat.shiftLeft_eq]; omega
     exact Nat.mod_eq_of_lt hLt
-  rw [UInt64.toNat_toUInt32, UInt64.toNat_or, hShift, UInt32.toNat_toUInt64]
+  rw [UInt64.toNat_toUInt16, UInt64.toNat_or, hShift, UInt16.toNat_toUInt64]
   rw [Nat.testBit_mod_two_pow, Nat.testBit_or, Nat.testBit_shiftLeft]
-  by_cases hk : k < 32
-  · have hGe : ¬ (32 ≤ k) := by omega
+  by_cases hk : k < 16
+  · have hGe : ¬ (16 ≤ k) := by omega
     simp [hk, hGe]
   · have hIdxBit : idx.toNat.testBit k = false :=
       Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) (by omega)))
     simp [hk, hIdxBit]
 
-/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the upper 32-bit `generation`. -/
-theorem userData_pack_generation (g idx : UInt32) :
-    UserData.generation (UserData.pack g idx) = g := by
-  apply UInt32.toNat_inj.mp
+/-- Pure-kernel bit-level proof that `UserData.pack g idx` preserves the upper 48-bit `generation`. -/
+theorem userData_pack_generation (g : UInt64) (idx : UInt16) :
+    UserData.generation (UserData.pack g idx) = g &&& UserData.genMask := by
+  apply UInt64.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro k
   unfold UserData.generation UserData.pack
-  have hg : g.toNat < 2 ^ 32 := g.toNat_lt
-  have hi : idx.toNat < 2 ^ 32 := idx.toNat_lt
-  have hShift : (g.toUInt64 <<< 32).toNat = g.toNat <<< 32 := by
-    rw [UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64]
-    have hMod : (32 : UInt64).toNat % 64 = 32 := by decide
+  have hMask : (g &&& UserData.genMask).toNat < 2 ^ 48 := by
+    rw [and_genMask_toNat]; exact Nat.mod_lt _ (by decide)
+  have hi : idx.toNat < 2 ^ 16 := idx.toNat_lt
+  have hShift : ((g &&& UserData.genMask) <<< 16).toNat = (g &&& UserData.genMask).toNat <<< 16 := by
+    rw [UInt64.toNat_shiftLeft]
+    have hMod : (16 : UInt64).toNat % 64 = 16 := by decide
     rw [hMod]
-    have hLt : g.toNat <<< 32 < 2 ^ 64 := by
+    have hLt : (g &&& UserData.genMask).toNat <<< 16 < 2 ^ 64 := by
       rw [Nat.shiftLeft_eq]; omega
     exact Nat.mod_eq_of_lt hLt
-  rw [UInt64.toNat_toUInt32, UInt64.toNat_shiftRight, UInt64.toNat_or, hShift, UInt32.toNat_toUInt64]
-  have hMod : (32 : UInt64).toNat % 64 = 32 := by decide
-  rw [hMod, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_shiftLeft]
-  by_cases hk : k < 32
-  · have hGe : 32 ≤ 32 + k := by omega
-    have hSub : 32 + k - 32 = k := by omega
-    have hIdxBit : idx.toNat.testBit (32 + k) = false :=
-      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) hGe))
-    simp [hk, hGe, hSub, hIdxBit]
-  · have hGBit : g.toNat.testBit k = false :=
-      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hg (Nat.pow_le_pow_right (by decide) (by omega)))
-    simp [hk, hGBit]
+  rw [UInt64.toNat_shiftRight, UInt64.toNat_or, hShift, UInt16.toNat_toUInt64]
+  have hMod : (16 : UInt64).toNat % 64 = 16 := by decide
+  rw [hMod, Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_shiftLeft]
+  have hGe : 16 ≤ 16 + k := by omega
+  have hSub : 16 + k - 16 = k := by omega
+  have hIdxBit : idx.toNat.testBit (16 + k) = false :=
+    Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hi (Nat.pow_le_pow_right (by decide) hGe))
+  simp [hGe, hSub, hIdxBit]
 
-/-- Pure-kernel proof that `nextGen` never fixes any generation counter `g` (`nextGen g ≠ g`). -/
-private theorem nextGen_ne (g : UInt32) :
-    (if g + 1 == 0 then (1 : UInt32) else g + 1) ≠ g := by
-  intro hEq
-  have hLt : g.toNat < 2 ^ 32 := g.toNat_lt
-  by_cases hWrap : g + 1 == 0
-  · simp only [hWrap, ↓reduceIte] at hEq
-    have hg1 : g = 1 := hEq.symm
-    subst hg1
-    exact absurd hWrap (by decide)
-  · simp only [hWrap, Bool.false_eq_true, ↓reduceIte] at hEq
-    have hNat := congrArg UInt32.toNat hEq
-    rw [UInt32.toNat_add] at hNat
-    have hOne : (1 : UInt32).toNat = 1 := rfl
-    rw [hOne] at hNat
-    by_cases hMax : g.toNat + 1 < 2 ^ 32
-    · rw [Nat.mod_eq_of_lt hMax] at hNat; omega
-    · have hgMax : g.toNat + 1 = 2 ^ 32 := by omega
-      rw [hgMax, Nat.mod_self] at hNat
-      omega
+/-- Idempotence of 48-bit generation masking. -/
+theorem genMask_idempotent (g : UInt64) :
+    (g &&& UserData.genMask) &&& UserData.genMask = g &&& UserData.genMask := by
+  apply genMask_eq_self
+  rw [and_genMask_toNat]
+  exact Nat.mod_lt _ (by decide)
 
 /--
   **T5e (Generational Table Insert → Complete Round-Trip):**
@@ -470,8 +469,8 @@ theorem T5e_table_insert_complete_roundtrip {α : Type}
       subst hTokEq
       subst hT1Eq
       unfold InFlightTable.complete
-      rw [userData_pack_slotIndex, userData_pack_generation]
-      have hLtSet : idx.toNat < (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry }).size := by
+      rw [userData_pack_slotIndex, userData_pack_generation, genMask_idempotent]
+      have hLtSet : idx.toNat < (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation &&& UserData.genMask, entry := some entry }).size := by
         simpa using hLt
       simp only [hLtSet, ↓reduceDIte, Array.getElem_set_self, bne_self_eq_false, Bool.false_eq_true,
                  ↓reduceIte]
@@ -711,23 +710,46 @@ theorem RegionInv.release {rs rs' : RegionState} {s : SlotId}
     | cancelling _ => simp [hEq] at hRel
   · simp at hRel
 
-/-- Structural invariant on `InFlightTable`: `freeList` has no duplicates and only points to
-    in-bounds slots whose `entry` is currently `none`. -/
+/-- Helper: mapping `UInt16.ofNat` over `List.range n` with `n ≤ UInt16.size` produces a duplicate-free list. -/
+private theorem nodup_map_uint16_range {n : Nat} (hBound : n ≤ UInt16.size) :
+    ((List.range n).map UInt16.ofNat).Nodup := by
+  induction n with
+  | zero => simp
+  | succ k ih =>
+    rw [List.range_succ, List.map_append, List.map_singleton, List.nodup_append]
+    refine ⟨ih (by omega), by simp, ?_⟩
+    intro x hx y hy hEq
+    simp only [List.mem_singleton] at hy
+    subst hy
+    obtain ⟨i, hiRange, rfl⟩ := List.mem_map.mp hx
+    have hiLt : i < k := List.mem_range.mp hiRange
+    have hkLt : k < UInt16.size := by omega
+    have hiLtSz : i < UInt16.size := Nat.lt_trans hiLt hkLt
+    have hNat := congrArg UInt16.toNat hEq
+    rw [UInt16.toNat_ofNat', UInt16.toNat_ofNat',
+        Nat.mod_eq_of_lt hiLtSz, Nat.mod_eq_of_lt hkLt] at hNat
+    omega
+
+/-- Structural invariant on `InFlightTable`: `freeList` has no duplicates, only points to
+    in-bounds unoccupied slots, capacity fits in 16 bits (`≤ 65,536`), and every slot's
+    generation fits in 48 bits (`< 2^48`). -/
 structure TableInv {α : Type} (t : InFlightTable α) : Prop where
   /-- No slot index appears twice on the table free list. -/
   freeNodup : t.freeList.Nodup
   /-- Every index on `freeList` is in bounds and currently unoccupied (`entry = none`). -/
   freeEmpty : ∀ idx ∈ t.freeList, ∃ h : idx.toNat < t.slots.size, t.slots[idx.toNat].entry = none
-  /-- Table capacity fits within 32-bit slot indices (`≤ 2^32`). -/
-  sizeBound : t.slots.size ≤ UInt32.size
+  /-- Table capacity fits within 16-bit slot indices (`≤ 65,536`). -/
+  sizeBound : t.slots.size ≤ UInt16.size
+  /-- Every slot's generation counter stays strictly below `2^48`. -/
+  genBound  : ∀ (i : Nat) (h : i < t.slots.size), t.slots[i].generation.toNat < UserData.genLimit
 
 /--
   Trace-scoped generational freshness invariant linking `InFlightTable` to the global
   `submitted` token history of `RAWorld`:
-  Every previously submitted token `tok ∈ submitted` either has a strictly older generation
-  than its slot's current generation, OR currently occupies that slot (`entry.isSome = true`
-  with matching generation). Consequently, any slot popped from `freeList` (`entry = none`)
-  is provably guaranteed to mint a token `tok ∉ submitted`!
+  Every previously submitted token `tok ∈ submitted` either has a strictly older 48-bit
+  generation than its slot's current generation, OR currently occupies that slot
+  (`entry.isSome = true` with matching generation). Consequently, any slot popped from
+  `freeList` (`entry = none`) is provably guaranteed to mint a token `tok ∉ submitted`!
 -/
 def TableFreshBound {α : Type} (t : InFlightTable α) (submitted : List UInt64) : Prop :=
   ∀ tok ∈ submitted,
@@ -736,18 +758,21 @@ def TableFreshBound {α : Type} (t : InFlightTable α) (submitted : List UInt64)
       (t.slots[(UserData.slotIndex tok).toNat].generation = UserData.generation tok ∧
        t.slots[(UserData.slotIndex tok).toNat].entry.isSome = true)
 
-theorem TableInv.init {α : Type} (cap : Nat) (hBound : cap ≤ UInt32.size) :
+theorem TableInv.init {α : Type} (cap : Nat) (hBound : cap ≤ UInt16.size) :
     TableInv (InFlightTable.init (α := α) cap) where
-  freeNodup := nodup_map_uint32_range hBound
+  freeNodup := nodup_map_uint16_range hBound
   freeEmpty := by
     intro idx hMem
     obtain ⟨i, hiRange, rfl⟩ := List.mem_map.mp hMem
     have hiLt : i < cap := List.mem_range.mp hiRange
-    have hToNat : (UInt32.ofNat i).toNat = i := by
-      rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hiLt hBound)]
+    have hToNat : (UInt16.ofNat i).toNat = i := by
+      rw [UInt16.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hiLt hBound)]
     refine ⟨by simp [InFlightTable.init, hToNat, hiLt], ?_⟩
     simp [InFlightTable.init, hToNat]
   sizeBound := by simpa [InFlightTable.init] using hBound
+  genBound := by
+    intro i hi
+    simp [InFlightTable.init, UserData.genLimit]
 
 theorem TableFreshBound.init {α : Type} (cap : Nat) :
     TableFreshBound (InFlightTable.init (α := α) cap) [] := by
@@ -778,44 +803,53 @@ theorem TableInv.insert_fresh {α : Type} {t t' : InFlightTable α} {entry : InF
       rcases hIns with ⟨rfl, rfl⟩
       have hNodup := List.nodup_cons.mp (hFl ▸ hInv.freeNodup)
       obtain ⟨_, hEmptyIdx⟩ := hInv.freeEmpty idx (by rw [hFl]; exact List.mem_cons_self)
-      have hTokFresh : UserData.pack t.slots[idx.toNat].generation idx ∉ submitted := by
+      have hMaskEq : t.slots[idx.toNat].generation &&& UserData.genMask = t.slots[idx.toNat].generation :=
+        genMask_eq_self (hInv.genBound idx.toNat hLt)
+      have hTokFresh : UserData.pack (t.slots[idx.toNat].generation &&& UserData.genMask) idx ∉ submitted := by
         intro hMem
         obtain ⟨hxLt, hCase⟩ := hFreshB _ hMem
-        simp only [userData_pack_slotIndex, userData_pack_generation] at hCase
+        simp only [userData_pack_slotIndex, userData_pack_generation, hMaskEq] at hCase
         rcases hCase with hLtGen | ⟨_, hSome⟩
         · omega
         · simp [hEmptyIdx] at hSome
-      have hInv' : TableInv { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry },
+      have hInv' : TableInv { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation &&& UserData.genMask, entry := some entry },
                               freeList := rest, inFlight := t.inFlight + 1 } := by
-        refine ⟨hNodup.2, ?_, by simpa using hInv.sizeBound⟩
-        intro j hj
-        have hjNe : j ≠ idx := fun hEq => hNodup.1 (hEq ▸ hj)
-        have hIdxNe : idx.toNat ≠ j.toNat := fun hE => hjNe (UInt32.toNat_inj.mp hE.symm)
-        obtain ⟨hjLt, hjEmp⟩ := hInv.freeEmpty j (by rw [hFl]; exact List.mem_cons_of_mem idx hj)
-        refine ⟨by simpa using hjLt, ?_⟩
-        simp [Array.getElem_set, hIdxNe, hjEmp]
+        refine ⟨hNodup.2, ?_, by simpa using hInv.sizeBound, ?_⟩
+        · intro j hj
+          have hjNe : j ≠ idx := fun hEq => hNodup.1 (hEq ▸ hj)
+          have hIdxNe : idx.toNat ≠ j.toNat := fun hE => hjNe (UInt16.toNat_inj.mp hE.symm)
+          obtain ⟨hjLt, hjEmp⟩ := hInv.freeEmpty j (by rw [hFl]; exact List.mem_cons_of_mem idx hj)
+          refine ⟨by simpa using hjLt, ?_⟩
+          simp [Array.getElem_set, hIdxNe, hjEmp]
+        · intro i hi
+          have hi0 : i < t.slots.size := by simpa using hi
+          by_cases hEq : idx.toNat = i
+          · subst hEq
+            simp [Array.getElem_set_self, hMaskEq, hInv.genBound idx.toNat hLt]
+          · simp [Array.getElem_set, hEq, hInv.genBound i hi0]
       have hFresh' : TableFreshBound
-          { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry },
+          { slots := t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation &&& UserData.genMask, entry := some entry },
             freeList := rest, inFlight := t.inFlight + 1 }
-          (UserData.pack t.slots[idx.toNat].generation idx :: submitted) := by
+          (UserData.pack (t.slots[idx.toNat].generation &&& UserData.genMask) idx :: submitted) := by
         intro x hx
         simp only [List.mem_cons] at hx
         rcases hx with rfl | hxOld
         · refine ⟨by simp [userData_pack_slotIndex, hLt], ?_⟩
           right
-          simp [userData_pack_slotIndex, userData_pack_generation]
+          simp [userData_pack_slotIndex, userData_pack_generation, genMask_idempotent]
         · obtain ⟨hxLt, hxCase⟩ := hFreshB x hxOld
           refine ⟨by simpa using hxLt, ?_⟩
           by_cases hSame : (UserData.slotIndex x).toNat = idx.toNat
           · rcases hxCase with hLtGen | ⟨_, hSome⟩
             · left
               have hSlotEq :
-                  (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation, entry := some entry })[(UserData.slotIndex x).toNat]'(by simpa using hxLt) =
-                  { generation := t.slots[idx.toNat].generation, entry := some entry } := by
+                  (t.slots.set idx.toNat { generation := t.slots[idx.toNat].generation &&& UserData.genMask, entry := some entry })[(UserData.slotIndex x).toNat]'(by simpa using hxLt) =
+                  { generation := t.slots[idx.toNat].generation &&& UserData.genMask, entry := some entry } := by
                 simp [hSame]
               have hGenEq : t.slots[(UserData.slotIndex x).toNat].generation = t.slots[idx.toNat].generation := by
                 simp [hSame]
-              simpa [hSlotEq, hGenEq] using hLtGen
+              rw [hSlotEq]
+              simpa [hMaskEq, hGenEq] using hLtGen
             · exfalso
               have hEntEq : t.slots[(UserData.slotIndex x).toNat].entry = t.slots[idx.toNat].entry := by
                 simp [hSame]
@@ -827,14 +861,15 @@ theorem TableInv.insert_fresh {α : Type} {t t' : InFlightTable α} {entry : InF
     · simp at hIns
 
 /-- `InFlightTable.complete` preserves both `TableInv` and `TableFreshBound` under the
-    trace-scoped assumption that the completed slot's 32-bit generation counter has not
-    reached `UInt32.size - 1` (`< 2^32 - 1` reuses of that slot). -/
+    trace-scoped assumption that the completed slot's 48-bit generation counter has not
+    reached `UserData.genLimit - 1` (`< 2^48 - 1` reuses of that slot, ~1,130 years at
+    500k ops/s across 64 slots). -/
 theorem TableInv.complete_preserves {α : Type} {t t' : InFlightTable α} {entry : InFlightEntry α}
     {tok : UInt64} {submitted : List UInt64}
     (hInv : TableInv t) (hFreshB : TableFreshBound t submitted)
     (hComp : t.complete tok = .ok (entry, t'))
     (hNoGenWrap : ∀ (h : (UserData.slotIndex tok).toNat < t.slots.size),
-        t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UInt32.size) :
+        t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UserData.genLimit) :
     TableInv t' ∧ TableFreshBound t' submitted := by
   unfold InFlightTable.complete at hComp
   dsimp only at hComp
@@ -853,27 +888,37 @@ theorem TableInv.complete_preserves {α : Type} {t t' : InFlightTable α} {entry
           obtain ⟨_, hEmp⟩ := hInv.freeEmpty (UserData.slotIndex tok) hMem
           rw [hEnt] at hEmp
           cases hEmp
-        have hGenLt : t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UInt32.size :=
+        have hGenLt : t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UserData.genLimit :=
           hNoGenWrap hLt
+        have hNextEq :
+            (InFlightTable.nextGen t.slots[(UserData.slotIndex tok).toNat].generation).toNat =
+            t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 := by
+          unfold InFlightTable.nextGen
+          dsimp only
+          have hLt64 : t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 < UInt64.size := by
+            have hLim : UserData.genLimit < UInt64.size := by decide
+            omega
+          have hAddNat : (t.slots[(UserData.slotIndex tok).toNat].generation + 1).toNat =
+              t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 := by
+            rw [UInt64.toNat_add]
+            exact Nat.mod_eq_of_lt hLt64
+          have hMaskNat : ((t.slots[(UserData.slotIndex tok).toNat].generation + 1) &&& UserData.genMask).toNat =
+              t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 := by
+            rw [and_genMask_toNat, hAddNat]
+            exact Nat.mod_eq_of_lt hGenLt
+          have hNeZero : (((t.slots[(UserData.slotIndex tok).toNat].generation + 1) &&& UserData.genMask) == 0) = false := by
+            cases hZ : (((t.slots[(UserData.slotIndex tok).toNat].generation + 1) &&& UserData.genMask) == 0)
+            · rfl
+            · exfalso
+              have hEq0 : ((t.slots[(UserData.slotIndex tok).toNat].generation + 1) &&& UserData.genMask).toNat = 0 :=
+                congrArg UInt64.toNat (beq_iff_eq.mp hZ)
+              omega
+          simp only [hNeZero, Bool.false_eq_true, ↓reduceIte, hMaskNat]
         have hNextGt :
             t.slots[(UserData.slotIndex tok).toNat].generation.toNat <
             (InFlightTable.nextGen t.slots[(UserData.slotIndex tok).toNat].generation).toNat := by
-          unfold InFlightTable.nextGen
-          dsimp only
-          have hAddNat : (t.slots[(UserData.slotIndex tok).toNat].generation + 1).toNat =
-              t.slots[(UserData.slotIndex tok).toNat].generation.toNat + 1 := by
-            rw [UInt32.toNat_add]
-            exact Nat.mod_eq_of_lt hGenLt
-          have hNeZero : (t.slots[(UserData.slotIndex tok).toNat].generation + 1 == 0) = false := by
-            cases hZ : (t.slots[(UserData.slotIndex tok).toNat].generation + 1 == 0)
-            · rfl
-            · exfalso
-              have hEq0 : (t.slots[(UserData.slotIndex tok).toNat].generation + 1).toNat = 0 :=
-                congrArg UInt32.toNat (beq_iff_eq.mp hZ)
-              omega
-          simp only [hNeZero, Bool.false_eq_true, ↓reduceIte, hAddNat]
           omega
-        refine ⟨⟨List.nodup_cons.mpr ⟨hNotFree, hInv.freeNodup⟩, ?_, by simpa using hInv.sizeBound⟩, ?_⟩
+        refine ⟨⟨List.nodup_cons.mpr ⟨hNotFree, hInv.freeNodup⟩, ?_, by simpa using hInv.sizeBound, ?_⟩, ?_⟩
         · intro j hj
           simp only [List.mem_cons] at hj
           rcases hj with rfl | hjOld
@@ -886,6 +931,12 @@ theorem TableInv.complete_preserves {α : Type} {t t' : InFlightTable α} {entry
               rw [hEnt, hjEmp] at hSt; cases hSt
             refine ⟨by simpa using hjLt, ?_⟩
             simp [Array.getElem_set, hIdxNe, hjEmp]
+        · intro i hi
+          have hi0 : i < t.slots.size := by simpa using hi
+          by_cases hEq : (UserData.slotIndex tok).toNat = i
+          · subst hEq
+            simp [Array.getElem_set_self, hNextEq, hGenLt]
+          · simp [Array.getElem_set, hEq, hInv.genBound i hi0]
         · intro x hx
           obtain ⟨hxLt, hxCase⟩ := hFreshB x hx
           refine ⟨by simpa using hxLt, ?_⟩
@@ -905,7 +956,7 @@ theorem TableInv.complete_preserves {α : Type} {t t' : InFlightTable α} {entry
             · rw [hOldGenEq] at hLtG
               omega
             · rw [hOldGenEq] at hEqG
-              have hNatEq := congrArg UInt32.toNat hEqG
+              have hNatEq := congrArg UInt64.toNat hEqG
               omega
           · have hIdxNe : (UserData.slotIndex tok).toNat ≠ (UserData.slotIndex x).toNat :=
               fun hE => hSame hE.symm

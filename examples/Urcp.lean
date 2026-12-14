@@ -47,7 +47,7 @@ private def copyUringFile (srcPath dstPath : String) (depth chunkSize : Nat) (di
     Switch.run fun sw => do
       let src ← File.openRead sw srcPath direct
       let dst ← File.openWrite sw dstPath direct
-      Flow.copyFileParallel src dst depth
+      Flow.copyFileParallel src dst depth direct
 
 /-- Many small files copy: blocking sequential baseline. -/
 private def copyBlockingMany (srcDir dstDir : String) (count chunkSize : Nat) : IO UInt64 := do

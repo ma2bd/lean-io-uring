@@ -53,7 +53,7 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
     guard := guard - 1
     let mut pushedThisRound : Nat := 0
     while submitted < totalOps && pushedThisRound < batchSize do
-      let tok := UserData.pack (UInt32.ofNat (submitted + 1)) (UInt32.ofNat submitted)
+      let tok := UserData.pack (UInt64.ofNat (submitted + 1)) (UInt16.ofNat submitted)
       match ← st.tryPushSqe (RawSqe.nop tok) with
       | some st' =>
         st := st'
@@ -75,7 +75,7 @@ def runNopRoundTrip {m : Type → Type} [Monad m] [RingMem m]
         if !cqe.isOk then
           return .error s!"NOP failed with res={cqe.res}"
         let idx := (UserData.slotIndex cqe.userData).toNat
-        let expectedGen := UInt32.ofNat (idx + 1)
+        let expectedGen := UInt64.ofNat (idx + 1)
         if UserData.generation cqe.userData != expectedGen then
           return .error s!"Corrupted generation for slot {idx}"
         if h : idx < seen.size then

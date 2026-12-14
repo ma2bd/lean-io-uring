@@ -103,7 +103,7 @@ inductive SystemStep {α : Type} {sqG cqG : RingGeometry} (sqpoll : Bool) :
   | reapOne {sys : SystemState α sqG cqG}
       {comp : CompletedOp α} {eng' : CoreEngine α} {exec' : RAExecState sqG cqG}
       (hNoGenWrap : ∀ (h : (UserData.slotIndex comp.token).toNat < sys.engine.table.slots.size),
-          sys.engine.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UInt32.size)
+          sys.engine.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UserData.genLimit)
       (hRun : (sys.engine.reapOne (m := RAExecM sqG cqG)).run sys.exec =
               (.ok (some (comp, eng')), exec')) :
       SystemStep sqpoll sys { sys with engine := eng', exec := exec' }
@@ -112,7 +112,7 @@ inductive SystemStep {α : Type} {sqG cqG : RingGeometry} (sqpoll : Bool) :
       {comp : CompletedOp α} {eng' : CoreEngine α} {exec' : RAExecState sqG cqG}
       {slot : SlotId} {r' : RegionState}
       (hNoGenWrap : ∀ (h : (UserData.slotIndex comp.token).toNat < sys.engine.table.slots.size),
-          sys.engine.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UInt32.size)
+          sys.engine.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UserData.genLimit)
       (hRun : (sys.engine.reapOne (m := RAExecM sqG cqG)).run sys.exec =
               (.ok (some (comp, eng')), exec'))
       (hRec : sys.region.reclaimFromKernel slot comp.token = .ok r') :
@@ -168,7 +168,7 @@ theorem SystemInv.init {α : Type} (sqG cqG : RingGeometry) (slotCount : Nat) (s
     (sqpoll : Bool) (hSlotBound : slotCount ≤ UInt32.size) :
     SystemInv sqpoll (SystemState.init α sqG cqG slotCount slotSize) := by
   have hInit := exec_init_refines sqG cqG
-  have hCqCapBound : cqG.cap ≤ UInt32.size := Nat.le_trans cqG.cap_le_max (by decide)
+  have hCqCapBound : cqG.cap ≤ UInt16.size := Nat.le_trans cqG.cap_le_max (by decide)
   unfold SystemState.init CoreEngine.init
   simp only [bind, StateT.bind, pure, StateT.pure, StateT.run, Option.getD_none]
   cases hRun : (RingState.init (m := RAExecM sqG cqG)) (RAExecState.init sqG cqG) with

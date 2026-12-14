@@ -314,17 +314,24 @@ def atRemoveDir : UInt32 := 0x200
 /-- Linux `AT_EMPTY_PATH` flag (`0x1000`) allowing `IORING_OP_STATX` to query an open `fd` directly. -/
 def atEmptyPath : UInt32 := 0x1000
 
-/- Generational `user_data` packing: `(generation <<< 32) ||| slotIndex` prevents ABA collisions. -/
+/- Generational `user_data` packing: `(generation48 <<< 16) ||| slotIndex16` prevents ABA collisions
+   for `2^48 - 1` reuses per slot (~1,130 years at 500k ops/s across 64 slots). -/
 namespace UserData
-/-- Pack a 32-bit generation counter and 32-bit slot index into a 64-bit `user_data` token. -/
-def pack (generation slotIndex : UInt32) : UInt64 :=
-  (generation.toUInt64 <<< 32) ||| slotIndex.toUInt64
+/-- Bitmask for the 48-bit generational counter (`2^48 - 1`). -/
+def genMask : UInt64 := 0x0000FFFFFFFFFFFF
 
-/-- Extract the upper 32-bit generation counter from a packed `user_data` token. -/
-def generation (ud : UInt64) : UInt32 := (ud >>> 32).toUInt32
+/-- Upper bound `2^48` for the 48-bit generational counter. -/
+def genLimit : Nat := 2 ^ 48
 
-/-- Extract the lower 32-bit slot index from a packed `user_data` token. -/
-def slotIndex (ud : UInt64) : UInt32 := ud.toUInt32
+/-- Pack a 48-bit generation counter and 16-bit slot index into a 64-bit `user_data` token. -/
+def pack (generation : UInt64) (slotIndex : UInt16) : UInt64 :=
+  ((generation &&& genMask) <<< 16) ||| slotIndex.toUInt64
+
+/-- Extract the upper 48-bit generation counter from a packed `user_data` token. -/
+def generation (ud : UInt64) : UInt64 := ud >>> 16
+
+/-- Extract the lower 16-bit slot index from a packed `user_data` token. -/
+def slotIndex (ud : UInt64) : UInt16 := ud.toUInt16
 end UserData
 
 /-- Logical model of the 64-byte `struct io_uring_sqe`. -/

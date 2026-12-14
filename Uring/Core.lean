@@ -163,22 +163,23 @@ structure InFlightEntry (α : Type) where
   payload    : α
   deriving Repr, Inhabited
 
-/-- Single slot inside the generational slab table. -/
+/-- Single slot inside the generational slab table (48-bit generation counter). -/
 structure TableSlot (α : Type) where
-  generation   : UInt32 := 1
-  entry : Option (InFlightEntry α) := none
+  generation : UInt64 := 1
+  entry      : Option (InFlightEntry α) := none
   deriving Repr
 
 /--
-  Generational slab table mapping 64-bit `user_data` tokens back to in-flight
-  operations. Each reuse increments `generation` (wrapping past 0 → 1), ensuring any
-  stale or duplicate completion token is immediately detected (ABA prevention).
+  Generational slab table mapping 64-bit `user_data` tokens (`(gen48 <<< 16) ||| slotIdx16`)
+  back to in-flight operations. Each reuse increments the 48-bit `generation` (wrapping past
+  `0 → 1`), ensuring any stale or duplicate completion token is immediately detected (ABA
+  prevention for `2^48 - 1` completions per slot).
 -/
 structure InFlightTable (α : Type) where
   /-- Fixed-size array of generational slab slots. -/
   slots    : Array (TableSlot α)
-  /-- Stack of available slot indices ready for O(1) allocation. -/
-  freeList : List UInt32
+  /-- Stack of available 16-bit slot indices ready for O(1) allocation (`≤ 65,536`). -/
+  freeList : List UInt16
   /-- Number of currently active in-flight operations in the table. -/
   inFlight : Nat := 0
   deriving Repr
@@ -187,24 +188,24 @@ namespace InFlightTable
 
 def init (capacity : Nat) : InFlightTable α :=
   { slots    := Array.replicate capacity {}
-    freeList := (List.range capacity).map UInt32.ofNat
+    freeList := (List.range capacity).map UInt16.ofNat
     inFlight := 0 }
 
 def capacity (t : InFlightTable α) : Nat := t.slots.size
 
-/-- Increment a 32-bit slot generation counter, skipping `0` on wrap-around (`0 → 1`). -/
-def nextGen (g : UInt32) : UInt32 :=
-  let g' := g + 1
+/-- Increment a 48-bit slot generation counter, skipping `0` on wrap-around (`0 → 1`). -/
+def nextGen (g : UInt64) : UInt64 :=
+  let g' := (g + 1) &&& UserData.genMask
   if g' == 0 then 1 else g'
 
-/-- Allocate a fresh generational token and store `entry`. -/
+/-- Allocate a fresh 48-bit generational token and store `entry`. -/
 def insert (t : InFlightTable α) (entry : InFlightEntry α) : Option (UInt64 × InFlightTable α) :=
   match t.freeList with
   | [] => none
   | idx :: rest =>
     if h : idx.toNat < t.slots.size then
       let oldSlot := t.slots[idx.toNat]
-      let g := oldSlot.generation
+      let g := oldSlot.generation &&& UserData.genMask
       let tok := UserData.pack g idx
       let newSlot : TableSlot α := { generation := g, entry := some entry }
       some (tok, {

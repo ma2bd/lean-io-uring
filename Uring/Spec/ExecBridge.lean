@@ -1004,7 +1004,7 @@ theorem exec_coreEngine_reapOne_refines {α : Type} {sqG cqG : RingGeometry}
     (hSync : RingSync eng.ring s.world) (hNoFault : s.faulted = false)
     (hTInv : TableInv eng.table) (hTFresh : TableFreshBound eng.table s.world.submitted)
     (hNoGenWrap : ∀ (h : (UserData.slotIndex comp.token).toNat < eng.table.slots.size),
-        eng.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UInt32.size)
+        eng.table.slots[(UserData.slotIndex comp.token).toNat].generation.toNat + 1 < UserData.genLimit)
     (hRun : (eng.reapOne (m := RAExecM sqG cqG)).run s = (.ok (some (comp, eng')), s')) :
     RAReach s.world s'.world ∧
     s'.faulted = false ∧

@@ -354,7 +354,7 @@ theorem witness_systemReach_sqpoll_roundtrip :
             simp only [hHasMoreFalse, Bool.false_eq_true, ↓reduceIte, cqe4, hCompEq, pure, StateT.pure]
             rfl
           have hNoWrap : ∀ (h : (UserData.slotIndex comp8.token).toNat < sys7.engine.table.slots.size),
-              sys7.engine.table.slots[(UserData.slotIndex comp8.token).toNat].generation.toNat + 1 < UInt32.size := by
+              sys7.engine.table.slots[(UserData.slotIndex comp8.token).toNat].generation.toNat + 1 < UserData.genLimit := by
             intro hLt
             have hLt2 : (UserData.slotIndex tok2).toNat < sys7.engine.table.slots.size := hLt
             have hGen1 : sys7.engine.table.slots[(UserData.slotIndex comp8.token).toNat].generation = 1 := by

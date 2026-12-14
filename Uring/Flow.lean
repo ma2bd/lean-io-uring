@@ -777,13 +777,17 @@ def copy [Source σ] [Sink τ] (src : σ) (dst : τ) : UringM UInt64 :=
   up to `depth` `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` operations execute
   in parallel in batched `io_uring_enter` calls.
 -/
-def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
+def copyFileParallel (src dst : File) (depth : Nat := 16) (direct : Bool := false) : UringM UInt64 := do
   src.checkOpen
   dst.checkOpen
   let totalSize ← src.size
-  dst.truncate totalSize
-  if totalSize == 0 then return 0
-  let chunkSize := (← UringM.bufferSlotSize).toUInt64
+  if !direct then
+    dst.truncate totalSize
+  if totalSize == 0 then
+    dst.truncate 0
+    return 0
+  let slotSz ← UringM.bufferSlotSize
+  let chunkSize := slotSz.toUInt64
   let nextOffsetRef ← IO.mkRef (0 : UInt64)
   let workers := max 1 depth
   Switch.run fun sw => do
@@ -802,23 +806,36 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
             | none => active := false
             | some (pos, want64) =>
               let want := want64.toUInt32
+              -- For O_DIRECT, align the final chunk length up to 4096B (and truncate to exact
+              -- `totalSize` after all workers finish so arbitrary file sizes succeed cleanly).
+              let alignLen (n : UInt32) : UInt32 :=
+                if direct then
+                  let aligned := ((n + 4095) / 4096) * 4096
+                  min slotSz aligned
+                else n
+              let readReqLen := alignLen want
               -- Handle potential short reads within the chunk (bound to inner `sw`)
               let mut got : UInt32 := 0
               let r ← UringM.getReactor
               let baseAddr ← r.slotAddr slot
               while got < want do
-                let rem := want - got
+                let rem := if direct then alignLen (want - got) else (want - got)
+                let req := min rem (readReqLen - got)
                 let res ← sw.submitChecked
-                  (.readFixed src.fd slot.toBufferIndex (baseAddr + got.toUInt64) rem (pos + got.toUInt64))
+                  (.readFixed src.fd slot.toBufferIndex (baseAddr + got.toUInt64) req (pos + got.toUInt64))
                   (some slot)
                 let n := res.toNatClampNeg.toUInt32
                 if n == 0 then
                   throw (IO.userError s!"copyFileParallel: unexpected EOF at offset {pos + got.toUInt64}")
                 got := got + n
+              let writeLen := alignLen want
+              if direct && writeLen > want then
+                let padLen := (writeLen - want).toNat
+                r.writeSlotBytes slot (ByteArray.mk (Array.replicate padLen 0)) want
               -- Submit writes on inner `sw` as well so sibling errors cancel in-flight writes too
               let mut written : UInt32 := 0
-              while written < want do
-                let rem := want - written
+              while written < writeLen do
+                let rem := writeLen - written
                 let res ← sw.submitChecked
                   (.writeFixed dst.fd slot.toBufferIndex (baseAddr + written.toUInt64) rem (pos + written.toUInt64))
                   (some slot)
@@ -826,6 +843,8 @@ def copyFileParallel (src dst : File) (depth : Nat := 16) : UringM UInt64 := do
                 if n == 0 then
                   throw (IO.userError "copyFileParallel: unexpected 0-byte write")
                 written := written + n
+  if direct then
+    dst.truncate totalSize
   return totalSize
 
 end Flow
