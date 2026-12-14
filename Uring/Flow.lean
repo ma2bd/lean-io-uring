@@ -76,10 +76,24 @@ private def checkOpen (f : File) : UringM Unit := do
   if ← f.closed.get then
     throw (IO.userError "File handle is closed")
 
-/-- Query the file's current byte length via `fstat`. -/
+private def decodeStatxSizeLE (bs : ByteArray) : UInt64 :=
+  let b (i : Nat) : UInt64 := (bs.get! (40 + i)).toUInt64
+  b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
+  (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
+
+/-- Query the file's current byte length asynchronously via `IORING_OP_STATX` (`AT_EMPTY_PATH`,
+    zero blocking POSIX `fstat` syscalls on the reactor thread). -/
 def size (f : File) : UringM UInt64 := do
   f.checkOpen
-  Posix.fileSize f.fd
+  UringM.withTwoSlots fun emptyPathSlot statSlot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes emptyPathSlot (ByteArray.mk #[0])
+    let pathAddr ← r.slotAddr emptyPathSlot
+    let statAddr ← r.slotAddr statSlot
+    let _ ← f.sw.submitChecked
+      (.statx f.fd pathAddr statAddr statxSizeMask atEmptyPath) (some statSlot) [emptyPathSlot]
+    let statBytes ← r.readSlotBytes statSlot 256
+    return decodeStatxSizeLE statBytes
 
 /-- Resize the file via `ftruncate` (useful for pre-allocating destination files in `urcp`). -/
 def truncate (f : File) (sz : UInt64) : UringM Unit := do
@@ -185,10 +199,26 @@ def attach (sw : Switch) (fd : Int32) : UringM Socket := do
       pure ())
   return sock
 
-/-- Connect a TCP client socket to `127.0.0.1:port` and attach to `sw`. -/
-def connectLoopback (sw : Switch) (port : UInt16) : UringM Socket := do
-  let fd ← Posix.tcpConnectLoopback port
-  attach sw fd
+/--
+  Connect a TCP client socket asynchronously via `IORING_OP_CONNECT` (zero blocking `connect()`
+  syscalls!) to an IPv4 (`"127.0.0.1"`) or IPv6 (`"::1"`) numeric host and port, attached to `sw`.
+-/
+def connect (sw : Switch) (host : String) (port : UInt16) : UringM Socket := do
+  let saBytes ← Posix.encodeSockaddr host port
+  let isIpv6 := saBytes.size > 16
+  let fd ← Posix.tcpSocket isIpv6
+  let sock ← attach sw fd
+  UringM.withSlot fun addrSlot => do
+    let r ← UringM.getReactor
+    r.writeSlotBytes addrSlot saBytes 0
+    let addrPtr ← r.slotAddr addrSlot
+    let _ ← sw.submitChecked (.connect fd addrPtr saBytes.size.toUInt32) (some addrSlot)
+    pure ()
+  return sock
+
+/-- Connect a TCP client socket asynchronously to `127.0.0.1:port` via `IORING_OP_CONNECT` and attach to `sw`. -/
+def connectLoopback (sw : Switch) (port : UInt16) : UringM Socket :=
+  connect sw "127.0.0.1" port
 
 private def checkOpen (s : Socket) : UringM Unit := do
   if ← s.closed.get then
@@ -285,9 +315,11 @@ structure Listener where
 
 namespace Listener
 
-/-- Bind a listening TCP socket on `127.0.0.1:port` (`port = 0` chooses an ephemeral port). -/
-def bindLoopback (sw : Switch) (port : UInt16 := 0) (backlog : UInt32 := 128) : UringM Listener := do
-  let (fd, boundPort) ← Posix.tcpListen port backlog
+/-- Bind a listening TCP socket on any numeric IPv4 (`"127.0.0.1"`, `"0.0.0.0"`) or IPv6
+    (`"::1"`, `"::"`) address (`port = 0` chooses an ephemeral port). -/
+def bind (sw : Switch) (host : String := "127.0.0.1") (port : UInt16 := 0) (backlog : UInt32 := 128) :
+    UringM Listener := do
+  let (fd, boundPort) ← Posix.tcpListenAddr host port backlog
   let closedRef ← IO.mkRef false
   let l : Listener := ⟨fd, boundPort, closedRef, sw⟩
   sw.onRelease (do
@@ -296,6 +328,10 @@ def bindLoopback (sw : Switch) (port : UInt16 := 0) (backlog : UInt32 := 128) : 
       let _ ← UringM.submitOp (.close fd)
       pure ())
   return l
+
+/-- Bind a listening TCP socket on `127.0.0.1:port` (`port = 0` chooses an ephemeral port). -/
+def bindLoopback (sw : Switch) (port : UInt16 := 0) (backlog : UInt32 := 128) : UringM Listener :=
+  bind sw "127.0.0.1" port backlog
 
 private def checkOpen (l : Listener) : UringM Unit := do
   if ← l.closed.get then

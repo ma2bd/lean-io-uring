@@ -100,6 +100,8 @@ inductive Opcode where
   | asyncCancel
   /-- `IORING_OP_LINK_TIMEOUT` (15): deadline bound linked to a preceding `IOSQE_IO_LINK` SQE. -/
   | linkTimeout
+  /-- `IORING_OP_CONNECT` (16): asynchronous non-blocking TCP/UDP socket connect. -/
+  | connect
   /-- `IORING_OP_OPENAT` (18): asynchronous path open relative to `dirfd` (`AT_FDCWD`). -/
   | openat
   /-- `IORING_OP_CLOSE` (19): asynchronous file descriptor close (regular or direct). -/
@@ -135,6 +137,7 @@ def Opcode.toUInt8 : Opcode → UInt8
   | .accept      => 13
   | .asyncCancel => 14
   | .linkTimeout => 15
+  | .connect     => 16
   | .openat      => 18
   | .close       => 19
   | .statx       => 21
@@ -201,14 +204,100 @@ def singleMmap : UInt32 := 1 -- IORING_FEAT_SINGLE_MMAP
 def nodrop     : UInt32 := 2 -- IORING_FEAT_NODROP
 end FeatureFlags
 
-/- Standard Linux errno & `AT_FDCWD` constants (checked by `c/abi_check.c`). -/
+/- Standard Linux errno & `AT_*` constants (checked by `c/abi_check.c`). -/
 namespace Errno
-def eintr     : UInt32 := 4    -- EINTR
-def eagain    : UInt32 := 11   -- EAGAIN
-def etime     : UInt32 := 62   -- ETIME (normal expiry for IORING_OP_TIMEOUT)
-def enobufs   : UInt32 := 105  -- ENOBUFS (provided buffer ring temporarily empty)
-def ecanceled : UInt32 := 125  -- ECANCELED
+def eperm        : UInt32 := 1    -- EPERM
+def enoent       : UInt32 := 2    -- ENOENT
+def eintr        : UInt32 := 4    -- EINTR
+def eio          : UInt32 := 5    -- EIO
+def ebadf        : UInt32 := 9    -- EBADF
+def eagain       : UInt32 := 11   -- EAGAIN
+def enomem       : UInt32 := 12   -- ENOMEM
+def eacces       : UInt32 := 13   -- EACCES
+def efault       : UInt32 := 14   -- EFAULT
+def ebusy        : UInt32 := 16   -- EBUSY
+def eexist       : UInt32 := 17   -- EEXIST
+def einval       : UInt32 := 22   -- EINVAL
+def emfile       : UInt32 := 24   -- EMFILE
+def epipe        : UInt32 := 32   -- EPIPE
+def etime        : UInt32 := 62   -- ETIME (normal expiry for IORING_OP_TIMEOUT)
+def econnreset   : UInt32 := 104  -- ECONNRESET
+def enobufs      : UInt32 := 105  -- ENOBUFS (provided buffer ring temporarily empty)
+def etimedout    : UInt32 := 110  -- ETIMEDOUT
+def econnrefused : UInt32 := 111  -- ECONNREFUSED
+def ealready     : UInt32 := 114  -- EALREADY
+def einprogress  : UInt32 := 115  -- EINPROGRESS
+def ecanceled    : UInt32 := 125  -- ECANCELED
+
+/-- Symbolic name for common Linux errno codes. -/
+def name (e : UInt32) : String :=
+  if e == eperm then "EPERM"
+  else if e == enoent then "ENOENT"
+  else if e == eintr then "EINTR"
+  else if e == eio then "EIO"
+  else if e == ebadf then "EBADF"
+  else if e == eagain then "EAGAIN"
+  else if e == enomem then "ENOMEM"
+  else if e == eacces then "EACCES"
+  else if e == efault then "EFAULT"
+  else if e == ebusy then "EBUSY"
+  else if e == eexist then "EEXIST"
+  else if e == einval then "EINVAL"
+  else if e == emfile then "EMFILE"
+  else if e == epipe then "EPIPE"
+  else if e == etime then "ETIME"
+  else if e == econnreset then "ECONNRESET"
+  else if e == enobufs then "ENOBUFS"
+  else if e == etimedout then "ETIMEDOUT"
+  else if e == econnrefused then "ECONNREFUSED"
+  else if e == ealready then "EALREADY"
+  else if e == einprogress then "EINPROGRESS"
+  else if e == ecanceled then "ECANCELED"
+  else s!"ERRNO_{e}"
+
 end Errno
+
+/-- Structured `io_uring` operation error preserving the kernel's numeric `errno` code. -/
+structure UringError where
+  /-- Operation context (e.g. `"io_uring"`, `"connect"`, `"read"`). -/
+  op    : String
+  /-- Positive Linux errno value (`-cqe.res`). -/
+  errno : UInt32
+  /-- Raw signed negative `cqe.res`. -/
+  res   : Int32
+  deriving Repr, DecidableEq
+
+namespace UringError
+
+private def prefixTag : String := "[uring errno="
+
+/-- Format a `UringError` with a canonical machine-parseable prefix. -/
+def format (e : UringError) : String :=
+  s!"{prefixTag}{e.errno} ({Errno.name e.errno})] {e.op} failed (res={e.res})"
+
+/-- Convert a `UringError` to a standard Lean `IO.Error`. -/
+def toIOError (e : UringError) : IO.Error :=
+  IO.userError e.format
+
+/-- Construct an `IO.Error` directly from a failed CQE result `res < 0`. -/
+def fromRes (op : String) (res : Int32) : IO.Error :=
+  let errno := (0 - res).toUInt32
+  (UringError.mk op errno res).toIOError
+
+/-- Extract the numeric Linux `errno` from an `IO.Error` thrown by `lean-io-uring`, if present. -/
+def errno? (e : IO.Error) : Option UInt32 :=
+  let s := toString e
+  match s.splitOn prefixTag with
+  | _ :: rest :: _ =>
+    let digits := (rest.takeWhile Char.isDigit).toString
+    digits.toNat?.map UInt32.ofNat
+  | _ => none
+
+/-- Return `true` iff `e` is a `lean-io-uring` error carrying the exact Linux `errno`. -/
+def isErrno (e : IO.Error) (target : UInt32) : Bool :=
+  errno? e == some target
+
+end UringError
 
 /-- Linux `AT_FDCWD` sentinel (`-100`) for `IORING_OP_OPENAT`, `STATX`, `UNLINKAT`, `MKDIRAT`, `RENAMEAT`. -/
 def atFdcwd : Int32 := -100
@@ -221,6 +310,9 @@ def statxSizeMask : UInt32 := 0x200
 
 /-- Linux `AT_REMOVEDIR` flag (`0x200`) for removing a directory via `IORING_OP_UNLINKAT`. -/
 def atRemoveDir : UInt32 := 0x200
+
+/-- Linux `AT_EMPTY_PATH` flag (`0x1000`) allowing `IORING_OP_STATX` to query an open `fd` directly. -/
+def atEmptyPath : UInt32 := 0x1000
 
 /- Generational `user_data` packing: `(generation <<< 32) ||| slotIndex` prevents ABA collisions. -/
 namespace UserData

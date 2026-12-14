@@ -967,6 +967,102 @@ LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t port) {
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
 }
 
+/* Bind & listen on an IPv4 or IPv6 numeric address (`"127.0.0.1"`, `"0.0.0.0"`, `"::1"`, `"::"`).
+ * Returns (listen_fd_bits << 32) | bound_port. */
+LEAN_EXPORT lean_obj_res lean_uring_tcp_listen_addr(b_lean_obj_arg host_obj, uint16_t port, uint32_t backlog) {
+    const char *host = lean_string_cstr(host_obj);
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t ss_len = 0;
+    int family = AF_INET;
+
+    struct sockaddr_in *sin4 = (struct sockaddr_in *)&ss;
+    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+    if (inet_pton(AF_INET, host, &sin4->sin_addr) == 1) {
+        family = AF_INET;
+        sin4->sin_family = AF_INET;
+        sin4->sin_port = htons(port);
+        ss_len = (socklen_t)sizeof(struct sockaddr_in);
+    } else if (inet_pton(AF_INET6, host, &sin6->sin6_addr) == 1) {
+        family = AF_INET6;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        ss_len = (socklen_t)sizeof(struct sockaddr_in6);
+    } else {
+        return lean_io_result_mk_error(lean_decode_io_error(EINVAL, NULL));
+    }
+
+    int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    if (family == AF_INET6) {
+        int v6only = (strcmp(host, "::") == 0) ? 0 : 1;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+    if (bind(fd, (struct sockaddr *)&ss, ss_len) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    if (listen(fd, (int)backlog) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    socklen_t alen = ss_len;
+    if (getsockname(fd, (struct sockaddr *)&ss, &alen) < 0) {
+        int err = errno;
+        close(fd);
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    uint16_t bound_port = (family == AF_INET) ? ntohs(sin4->sin_port) : ntohs(sin6->sin6_port);
+    uint64_t packed = (((uint64_t)(uint32_t)fd) << 32) | (uint64_t)bound_port;
+    return lean_io_result_mk_ok(lean_box_uint64(packed));
+}
+
+/* Create an unconnected IPv4 or IPv6 TCP socket (ready for async IORING_OP_CONNECT). */
+LEAN_EXPORT lean_obj_res lean_uring_tcp_socket(uint8_t is_ipv6) {
+    int family = is_ipv6 ? AF_INET6 : AF_INET;
+    int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    int opt = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+/* Encode a numeric IPv4 or IPv6 host + port into a raw `struct sockaddr_in` (16B)
+ * or `struct sockaddr_in6` (28B) ByteArray for `IORING_OP_CONNECT`. */
+LEAN_EXPORT lean_obj_res lean_uring_encode_sockaddr(b_lean_obj_arg host_obj, uint16_t port) {
+    const char *host = lean_string_cstr(host_obj);
+    struct sockaddr_in sin4;
+    memset(&sin4, 0, sizeof(sin4));
+    if (inet_pton(AF_INET, host, &sin4.sin_addr) == 1) {
+        sin4.sin_family = AF_INET;
+        sin4.sin_port = htons(port);
+        lean_obj_res arr = lean_alloc_sarray(1, sizeof(sin4), sizeof(sin4));
+        memcpy(lean_sarray_cptr(arr), &sin4, sizeof(sin4));
+        return lean_io_result_mk_ok(arr);
+    }
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    if (inet_pton(AF_INET6, host, &sin6.sin6_addr) == 1) {
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons(port);
+        lean_obj_res arr = lean_alloc_sarray(1, sizeof(sin6), sizeof(sin6));
+        memcpy(lean_sarray_cptr(arr), &sin6, sizeof(sin6));
+        return lean_io_result_mk_ok(arr);
+    }
+    return lean_io_result_mk_error(lean_decode_io_error(EINVAL, NULL));
+}
+
 /* eventfd helpers for waking a dedicated io_uring reactor thread from Lean worker threads */
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t unused) {
     (void)unused;
@@ -1056,6 +1152,9 @@ LEAN_EXPORT lean_obj_res lean_uring_ftruncate(uint32_t fd, uint64_t sz) { (void)
 LEAN_EXPORT lean_obj_res lean_uring_close_fd(uint32_t fd) { (void)fd; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_pipe(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_tcp_listen(uint16_t p, uint32_t b) { (void)p; (void)b; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_tcp_listen_addr(b_lean_obj_arg h, uint16_t p, uint32_t b) { (void)h; (void)p; (void)b; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_tcp_socket(uint8_t v6) { (void)v6; return linux_only_err(); }
+LEAN_EXPORT lean_obj_res lean_uring_encode_sockaddr(b_lean_obj_arg h, uint16_t p) { (void)h; (void)p; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_tcp_connect_loopback(uint16_t p) { (void)p; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_create(uint32_t u) { (void)u; return linux_only_err(); }
 LEAN_EXPORT lean_obj_res lean_uring_eventfd_signal(uint32_t fd) { (void)fd; return linux_only_err(); }

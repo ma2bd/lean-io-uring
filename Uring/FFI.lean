@@ -211,6 +211,31 @@ def tcpListen (port : UInt16 := 0) (backlog : UInt32 := 128) : IO (Int32 × UInt
   let boundPort := packed.toUInt16
   return (fd, boundPort)
 
+@[extern "lean_uring_tcp_listen_addr"]
+private opaque tcpListenAddrRaw (host : @& String) (port : UInt16) (backlog : UInt32) : IO UInt64
+
+/-- Bind and listen on an IPv4 (`"127.0.0.1"`, `"0.0.0.0"`) or IPv6 (`"::1"`, `"::"`) address. -/
+def tcpListenAddr (host : String := "127.0.0.1") (port : UInt16 := 0) (backlog : UInt32 := 128) :
+    IO (Int32 × UInt16) := do
+  let packed ← tcpListenAddrRaw host port backlog
+  let fd := (packed >>> 32).toUInt32.toInt32
+  let boundPort := packed.toUInt16
+  return (fd, boundPort)
+
+@[extern "lean_uring_tcp_socket"]
+private opaque tcpSocketRaw (isIpv6 : UInt8) : IO UInt32
+
+/-- Create an unconnected TCP socket (`AF_INET` or `AF_INET6`) for async `IORING_OP_CONNECT`. -/
+def tcpSocket (isIpv6 : Bool := false) : IO Int32 := do
+  return (← tcpSocketRaw (if isIpv6 then 1 else 0)).toInt32
+
+@[extern "lean_uring_encode_sockaddr"]
+private opaque encodeSockaddrRaw (host : @& String) (port : UInt16) : IO ByteArray
+
+/-- Encode a numeric IPv4 or IPv6 host + port into a raw `sockaddr_in` (16B) or `sockaddr_in6` (28B). -/
+def encodeSockaddr (host : String) (port : UInt16) : IO ByteArray :=
+  encodeSockaddrRaw host port
+
 @[extern "lean_uring_tcp_connect_loopback"]
 private opaque tcpConnectRaw (port : UInt16) : IO UInt32
 

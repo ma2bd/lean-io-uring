@@ -603,7 +603,7 @@ partial def submitChecked (op : CoreOp) (bufferSlot : Option SlotId := none)
   else if cqe.errno? == some Errno.eintr then
     submitChecked op bufferSlot sqeFlags extraSlots
   else
-    throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
+    throw (UringError.fromRes "io_uring" cqe.res)
 
 /-- Encode a nanosecond duration as a 16-byte little-endian Linux `struct __kernel_timespec`. -/
 def encodeTimespecLE (nanos : UInt64) : ByteArray := Id.run do
@@ -795,7 +795,7 @@ partial def submitChecked (sw : Switch) (op : CoreOp) (bufferSlot : Option SlotI
   else if cqe.errno? == some Errno.eintr then
     sw.submitChecked op bufferSlot extraSlots
   else
-    throw (IO.userError s!"io_uring op failed with errno={cqe.errno?.getD 0} (res={cqe.res})")
+    throw (UringError.fromRes "io_uring" cqe.res)
 
 /--
   Cancellation-aware `io_uring` sleep (`IORING_OP_TIMEOUT`) bound to `sw`.
@@ -811,9 +811,9 @@ def sleepMs (sw : Switch) (ms : UInt64) : UringM Unit :=
     if cqe.errno? == some Errno.etime || cqe.isOk then
       pure ()
     else if cqe.errno? == some Errno.ecanceled then
-      throw (IO.userError "Switch.sleepMs cancelled")
+      throw (UringError.fromRes "Switch.sleepMs" cqe.res)
     else
-      throw (IO.userError s!"Switch.sleepMs failed with res={cqe.res}")
+      throw (UringError.fromRes "Switch.sleepMs" cqe.res)
 
 /--
   Atomically allocate `(opSlot, tsSlot)` via `withTwoSlots` and submit `buildOp opSlot opAddr`

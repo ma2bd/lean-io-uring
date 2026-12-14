@@ -41,6 +41,7 @@ extern Uring.RawRing.unregisterBuffers
 extern Uring.RawRing.unregisterFiles
 extern Uring.RawRing.writeSqeRaw
 extern _private.Uring.FFI.0.Uring.Posix.closeFdRaw
+extern _private.Uring.FFI.0.Uring.Posix.encodeSockaddrRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdCreateRaw
 extern _private.Uring.FFI.0.Uring.Posix.eventfdSignalRaw
 extern _private.Uring.FFI.0.Uring.Posix.fileSizeRaw
@@ -48,7 +49,9 @@ extern _private.Uring.FFI.0.Uring.Posix.ftruncateRaw
 extern _private.Uring.FFI.0.Uring.Posix.openFileRaw
 extern _private.Uring.FFI.0.Uring.Posix.pipeRaw
 extern _private.Uring.FFI.0.Uring.Posix.tcpConnectRaw
+extern _private.Uring.FFI.0.Uring.Posix.tcpListenAddrRaw
 extern _private.Uring.FFI.0.Uring.Posix.tcpListenRaw
+extern _private.Uring.FFI.0.Uring.Posix.tcpSocketRaw
 
 # --- Opaque external C pointer types (`Uring/FFI.lean`) ---
 opaque _private.Uring.FFI.0.Uring.RawBufferRingPointed

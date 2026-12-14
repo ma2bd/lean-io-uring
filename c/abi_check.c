@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <netinet/in.h>
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 
@@ -45,6 +46,7 @@ _Static_assert(IORING_OP_TIMEOUT      == 11, "IORING_OP_TIMEOUT");
 _Static_assert(IORING_OP_ACCEPT       == 13, "IORING_OP_ACCEPT");
 _Static_assert(IORING_OP_ASYNC_CANCEL == 14, "IORING_OP_ASYNC_CANCEL");
 _Static_assert(IORING_OP_LINK_TIMEOUT == 15, "IORING_OP_LINK_TIMEOUT");
+_Static_assert(IORING_OP_CONNECT      == 16, "IORING_OP_CONNECT");
 _Static_assert(IORING_OP_OPENAT       == 18, "IORING_OP_OPENAT");
 _Static_assert(IORING_OP_CLOSE        == 19, "IORING_OP_CLOSE");
 _Static_assert(IORING_OP_STATX        == 21, "IORING_OP_STATX");
@@ -71,8 +73,11 @@ _Static_assert(IORING_RECV_MULTISHOT   == 0x2,       "IORING_RECV_MULTISHOT");
 _Static_assert(IORING_FILE_INDEX_ALLOC == 0xFFFFFFFFU, "IORING_FILE_INDEX_ALLOC");
 _Static_assert(STATX_SIZE              == 0x200U,    "STATX_SIZE");
 _Static_assert(AT_REMOVEDIR            == 0x200,     "AT_REMOVEDIR");
+_Static_assert(AT_EMPTY_PATH           == 0x1000,    "AT_EMPTY_PATH");
 _Static_assert(sizeof(struct statx)    == 256,       "sizeof(struct statx)");
 _Static_assert(offsetof(struct statx, stx_size) == 40, "statx.stx_size offset");
+_Static_assert(sizeof(struct sockaddr_in)  == 16,    "sizeof(struct sockaddr_in)");
+_Static_assert(sizeof(struct sockaddr_in6) == 28,    "sizeof(struct sockaddr_in6)");
 _Static_assert(IORING_SETUP_SQPOLL     == (1U << 1), "IORING_SETUP_SQPOLL");
 _Static_assert(IORING_SETUP_NO_SQARRAY == (1U << 16), "IORING_SETUP_NO_SQARRAY");
 _Static_assert(IORING_FEAT_SINGLE_MMAP == (1U << 0), "IORING_FEAT_SINGLE_MMAP");
@@ -101,10 +106,27 @@ _Static_assert(AT_FDCWD                    == -100, "AT_FDCWD");
 _Static_assert(sizeof(struct __kernel_timespec) == 16, "__kernel_timespec size");
 _Static_assert(offsetof(struct __kernel_timespec, tv_sec)  == 0, "tv_sec offset");
 _Static_assert(offsetof(struct __kernel_timespec, tv_nsec) == 8, "tv_nsec offset");
+_Static_assert(EPERM                       == 1,    "EPERM");
+_Static_assert(ENOENT                      == 2,    "ENOENT");
 _Static_assert(EINTR                       == 4,    "EINTR");
+_Static_assert(EIO                         == 5,    "EIO");
+_Static_assert(EBADF                       == 9,    "EBADF");
 _Static_assert(EAGAIN                      == 11,   "EAGAIN");
+_Static_assert(ENOMEM                      == 12,   "ENOMEM");
+_Static_assert(EACCES                      == 13,   "EACCES");
+_Static_assert(EFAULT                      == 14,   "EFAULT");
+_Static_assert(EBUSY                       == 16,   "EBUSY");
+_Static_assert(EEXIST                      == 17,   "EEXIST");
+_Static_assert(EINVAL                      == 22,   "EINVAL");
+_Static_assert(EMFILE                      == 24,   "EMFILE");
+_Static_assert(EPIPE                       == 32,   "EPIPE");
 _Static_assert(ETIME                       == 62,   "ETIME");
+_Static_assert(ECONNRESET                  == 104,  "ECONNRESET");
 _Static_assert(ENOBUFS                     == 105,  "ENOBUFS");
+_Static_assert(ETIMEDOUT                   == 110,  "ETIMEDOUT");
+_Static_assert(ECONNREFUSED                == 111,  "ECONNREFUSED");
+_Static_assert(EALREADY                    == 114,  "EALREADY");
+_Static_assert(EINPROGRESS                 == 115,  "EINPROGRESS");
 _Static_assert(ECANCELED                   == 125,  "ECANCELED");
 
 int main(void) {

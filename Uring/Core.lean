@@ -27,6 +27,8 @@ inductive CoreOp where
   | openat      (dirfd : Int32) (pathAddr : UInt64) (nativeFlags : UInt32) (mode : UInt32 := 0o644)
   /-- `IORING_OP_ACCEPT`: single-shot or multishot (`AcceptFlags.multishot`) TCP accept. -/
   | accept      (fd : Int32) (flags : UInt32 := 0) (ioprio : UInt16 := 0)
+  /-- `IORING_OP_CONNECT`: asynchronous socket connect using a pinned `struct sockaddr` at `addrPtr`. -/
+  | connect     (fd : Int32) (addrPtr : UInt64) (addrLen : UInt32)
   /-- `IORING_OP_RECV`: socket receive into pinned memory address `addr`. -/
   | recv        (fd : Int32) (addr : UInt64) (len : UInt32) (flags : UInt32 := 0)
   /-- `IORING_OP_RECV` with `IOSQE_BUFFER_SELECT` selecting a buffer from provided group `bufGroup`. -/
@@ -88,6 +90,9 @@ def CoreOp.toRawSqe (op : CoreOp) (userData : UInt64) (sqeFlags : UInt8 := SqeFl
   | .accept fd flags ioprio =>
     { opcode := Opcode.accept.toUInt8, flags := sqeFlags, ioprio := ioprio, fd := fd,
       addr := 0, off := 0, opFlags := flags, userData := userData }
+  | .connect fd addrPtr addrLen =>
+    { opcode := Opcode.connect.toUInt8, flags := sqeFlags, fd := fd,
+      addr := addrPtr, off := addrLen.toUInt64, len := 0, userData := userData }
   | .recv fd addr len flags =>
     { opcode := Opcode.recv.toUInt8, flags := sqeFlags, fd := fd, addr := addr, len := len,
       opFlags := flags, userData := userData }
