@@ -11,3 +11,5 @@ import Uring.Spec.Switch
 import Uring.Spec.EndToEnd
 import Uring.Spec.Witnesses
 import Uring.Spec.Claims
+import Uring.Spec.DaemonWalBridge
+import Uring.Spec.DaemonReactorBridge

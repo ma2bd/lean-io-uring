@@ -1443,6 +1443,96 @@ def testRegDaemonNetworkingHelpers : IO Unit := do
   Posix.closeFd sfd
   IO.println "[PASS] R16 Daemon helpers (IORING_OP_SHUTDOWN half-close, TCP_NODELAY, fdatasync, MSG_NOSIGNAL, signalfd)"
 
+/-- R17: Reusable `Uring.Daemon.LinuxWal` (linked + `O_DIRECT|O_DSYNC` + `fsyncAll` + `truncate`)
+and `Uring.Daemon.LinuxReactor` (unified single-ring TCP echo + WAL on one `CoreEngine`). -/
+def testRegDaemonWalAndReactor : IO Unit := do
+  -- 1. `Uring.Daemon.LinuxWal` with 4 KiB sector-padding spec
+  let walPath : System.FilePath := "/tmp/lean_uring_r17_wal.bin"
+  try IO.FS.removeFile walPath catch _ => pure ()
+  let padSpec : Uring.Daemon.LinuxWal.DirectPadSpec := {
+    blockSize := 4096
+    padTotal := fun n =>
+      let rem := n % 4096
+      if rem == 0 then 0 else 4096 - rem
+    padHeader := fun total =>
+      let hdr := ByteArray.emptyWithCapacity 4
+      hdr.push 0x50 |>.push 0x41 |>.push ((total >>> 8).toUInt8) |>.push total.toUInt8
+  }
+  let wal ← Uring.Daemon.LinuxWal.openStrict walPath (directPad? := some padSpec)
+  let frame1 := "r17-wal-frame-one".toUTF8
+  let frame2 := "r17-wal-frame-two".toUTF8
+  let _ ← wal.writeChunks #[frame1] true
+  let _ ← wal.writeChunks #[frame2] false
+  wal.fsyncAll
+  wal.truncate 0
+  let _ ← wal.writeChunks #[frame1, frame2] true
+  wal.close
+  let walBytes ← IO.FS.readBinFile walPath
+  try IO.FS.removeFile walPath catch _ => pure ()
+  if walBytes.size < frame1.size + frame2.size then
+    throw (IO.userError s!"R17 LinuxWal size too small: {walBytes.size}")
+  if walBytes.extract 0 (frame1.size + frame2.size) != frame1 ++ frame2 then
+    throw (IO.userError "R17 LinuxWal content mismatch")
+
+  -- 2. `Uring.Daemon.LinuxReactor`: unified single-ring TCP echo + WAL commit
+  let rWalPath : System.FilePath := "/tmp/lean_uring_r17_reactor_wal.bin"
+  try IO.FS.removeFile rWalPath catch _ => pure ()
+  let nextCidRef ← IO.mkRef (1 : UInt64)
+  let outBufRef ← IO.mkRef (ByteArray.empty)
+  let evRef ← IO.mkRef (0 : UInt8)
+  let transport : Uring.Daemon.LinuxReactor.SansIoTransport := {
+    onConnOpen := fun _fd => do
+      let cid ← nextCidRef.get
+      nextCidRef.set (cid + 1)
+      return cid
+    onConnFeed := fun _cid bytes => do
+      if !bytes.isEmpty then
+        outBufRef.modify (· ++ bytes)
+        evRef.set 1
+    takeConnOut := fun _cid maxBytes => do
+      let cur ← outBufRef.get
+      if cur.isEmpty then return ByteArray.empty
+      let take := min cur.size maxBytes.toNat
+      outBufRef.set (cur.extract take cur.size)
+      return cur.extract 0 take
+    connShouldClose := fun _cid => pure false
+    onConnClose := fun _cid => pure ()
+    popEvent := do
+      let ev ← evRef.get
+      if ev != 0 then evRef.set 0
+      return ev
+  }
+  let drv ← Uring.Daemon.LinuxReactor.openStrict
+    "127.0.0.1" 0 rWalPath (pure transport) (directPad? := some padSpec)
+  try
+    -- Write WAL chunk directly through the unified reactor ring
+    let _ ← drv.commitWalChunks #[frame1] true
+    -- Spawn a loopback TCP client on a worker thread, echo through `LinuxReactorDriver`
+    let ping := "r17-unified-ping".toUTF8
+    let port := drv.boundPort
+    let cliTask ← IO.asTask (prio := .dedicated) do
+      Reactor.run (entries := 16) (bufferSlots := 4) (bufferSize := 1024) do
+        Switch.run fun sw => do
+          let cli ← Socket.connectLoopback sw port
+          cli.sendAll ping
+          let got ← cli.recv 64
+          cli.close
+          return got
+    let mut echoed := false
+    for _ in [:40] do
+      let ev ← drv.pollEvent 50
+      if ev == 1 then
+        drv.flushOutbound
+        echoed := true
+        break
+    let got ← IO.ofExcept (← IO.wait cliTask)
+    if !echoed || got != ping then
+      throw (IO.userError s!"R17 LinuxReactor echo failed: echoed={echoed}, got={String.fromUTF8! got}")
+  finally
+    drv.close
+    try IO.FS.removeFile rWalPath catch _ => pure ()
+  IO.println "[PASS] R17 Uring.Daemon (LinuxWal + unified single-ring LinuxReactor TCP echo & WAL)"
+
 def main : IO UInt32 := do
   IO.println "=== M0 + M1 + M2 + M5 + M6: lean-io-uring test suite ==="
 
@@ -1520,6 +1610,7 @@ def main : IO UInt32 := do
   testRegSpscThreadGuard
   testRegDirectUnalignedAndSoak
   testRegDaemonNetworkingHelpers
+  testRegDaemonWalAndReactor
 
-  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R16 checks passed ==="
+  IO.println "=== All M0 + M1 + M2 + M5 + M6 + M11 + M12 + R1–R17 checks passed ==="
   return 0
